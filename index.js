@@ -36,6 +36,8 @@ const subjectKeys = [
   "bangla",
   "english",
   "math",
+  "science",
+  "bawobi",
   "religion",
   "others",
 ];
