@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: school-website-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: MONGODB_URI
+        sync: false
