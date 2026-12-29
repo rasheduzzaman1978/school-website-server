@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: school-website-server
+    name: goyhatta-gps-server
     runtime: node
     plan: free
     buildCommand: npm install
