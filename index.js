@@ -111,10 +111,37 @@ const updatePositions = async (
 const normalizeName = (name) =>
   typeof name === "string" ? name.trim() : name;
 
-const normalizeStudentId = (studentId) =>
-  studentId === undefined || studentId === null
-    ? studentId
-    : String(studentId).trim();
+// বাংলা সংখ্যা (০-৯) ইংরেজি সংখ্যায় রূপান্তর
+const bengaliDigits = "০১২৩৪৫৬৭৮৯";
+const toEnglishDigits = (value) =>
+  String(value).replace(/[০-৯]/g, (digit) =>
+    String(bengaliDigits.indexOf(digit))
+  );
+
+// Student ID-র canonical রূপ: YYYY-NNNN
+// 2027-1, 2027-001, ২০২৭-০০১, 20270001 — সবই হবে 2027-0001
+// YYYY+serial pattern-এ না মিললে (যেমন পুরনো demo ID 2025-3-K-001)
+// ID যেমন আছে তেমনই থাকে (শুধু বাংলা সংখ্যা ইংরেজি হয়ে যায়)
+const normalizeStudentId = (studentId) => {
+  if (studentId === undefined || studentId === null) {
+    return studentId;
+  }
+
+  const converted = toEnglishDigits(String(studentId).trim());
+
+  // হাইফেন/ফাঁকা জায়গা বাদ দিয়ে YYYY + serial কিনা যাচাই
+  const compact = converted.replace(/[\s\-–—]/g, "");
+  const match = /^(\d{4})(\d+)$/.exec(compact);
+
+  if (!match) {
+    return converted;
+  }
+
+  const year = match[1];
+  const serial = Number(match[2]);
+
+  return `${year}-${String(serial).padStart(4, "0")}`;
+};
 
 // "2027-0001" ধরনের ID থেকে ভর্তির বছর বের করা
 const parseAdmissionYear = (studentId) => {
