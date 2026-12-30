@@ -631,6 +631,8 @@ async function run() {
     const studentInfoCollection = db.collection("student-info");
     const promotionLogsCollection =
       db.collection("promotion-logs");
+    const admissionApplicationsCollection =
+      db.collection("admissionApplications");
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
@@ -2436,6 +2438,144 @@ async function run() {
         res.status(500).send({
           message: error.message,
         });
+      }
+    });
+
+
+    // ---------- Admission Applications (অনলাইন ভর্তি ফরম) ----------
+    // POST public (অভিভাবক জমা দেন); GET/PATCH/DELETE শুধু admin.
+    // NID, জন্ম নিবন্ধন, মোবাইল — কোনো public GET নেই, তাই বাইরে যাবে না।
+    const admissionRateLimit = new Map(); // ip -> [timestamps]
+    const ADMISSION_FIELDS = [
+      "applicationDate","classApplying","gender","studentNameBn","studentNameEn",
+      "siblingsCount","dateOfBirth","birthRegistrationNo","fatherName","fatherNid",
+      "motherName","motherNid","guardianName","guardianRelation",
+      "permanentVillage","permanentPostOffice","permanentUpazila","permanentDistrict",
+      "currentVillage","currentPostOffice","currentUpazila","currentDistrict",
+      "bloodGroup","previousSchool","motherMobile","fatherMobile",
+    ];
+    const cleanAdmissionField = (value, max = 200) =>
+      value === undefined || value === null
+        ? ""
+        : String(value).trim().slice(0, max);
+
+    app.post("/admission-applications", async (req, res) => {
+      try {
+        const ip = req.ip || req.socket?.remoteAddress || "unknown";
+        const now = Date.now();
+        const recent = (admissionRateLimit.get(ip) || []).filter(
+          (t) => now - t < 60 * 60 * 1000
+        );
+        if (recent.length >= 30) {
+          return res.status(429).send({
+            message: "অনেক বেশি আবেদন পাঠানো হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।",
+          });
+        }
+        const body = req.body || {};
+        const doc = {};
+        for (const field of ADMISSION_FIELDS) {
+          doc[field] = cleanAdmissionField(body[field], field === "previousSchool" ? 300 : 200);
+        }
+        // মোবাইল/আইডি সংখ্যা ইংরেজি ডিজিটে সংরক্ষণ
+        for (const f of ["birthRegistrationNo","fatherNid","motherNid","motherMobile","fatherMobile","siblingsCount"]) {
+          doc[f] = toEnglishDigits(doc[f]).replace(/[\s-]/g, "");
+        }
+        const required = [
+          ["studentNameBn", "শিক্ষার্থীর নাম (বাংলায়)"],
+          ["classApplying", "ভর্তির শ্রেণি"],
+          ["fatherName", "পিতার নাম"],
+          ["motherName", "মাতার নাম"],
+        ];
+        for (const [field, label] of required) {
+          if (!doc[field]) {
+            return res.status(400).send({ message: `${label} দেওয়া আবশ্যক` });
+          }
+        }
+        const mobile = doc.motherMobile || doc.fatherMobile;
+        if (!mobile) {
+          return res.status(400).send({
+            message: "মায়ের অথবা বাবার মোবাইল নম্বর দেওয়া আবশ্যক",
+          });
+        }
+        if (!/^01[3-9]\d{8}$/.test(mobile)) {
+          return res.status(400).send({
+            message: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 01712345678)",
+          });
+        }
+        const validClasses = ["প্রাক-প্রাথমিক ৪+","প্রাক-প্রাথমিক ৫+","প্রথম","দ্বিতীয়","তৃতীয়","চতুর্থ","পঞ্চম","প্রথম শ্রেণি","দ্বিতীয় শ্রেণি","তৃতীয় শ্রেণি","চতুর্থ শ্রেণি","পঞ্চম শ্রেণি"];
+        if (!validClasses.includes(doc.classApplying)) {
+          return res.status(400).send({ message: "সঠিক শ্রেণি বাছাই করুন" });
+        }
+        doc.status = "pending";
+        doc.createdAt = new Date();
+        doc.referenceNo =
+          "ADM-" + new Date().getFullYear() + "-" +
+          Math.random().toString(36).slice(2, 8).toUpperCase();
+        const result = await admissionApplicationsCollection.insertOne(doc);
+        recent.push(now);
+        admissionRateLimit.set(ip, recent);
+        res.status(201).send({
+          message: "আপনার ভর্তি আবেদন সফলভাবে জমা হয়েছে",
+          referenceNo: doc.referenceNo,
+          insertedId: result.insertedId,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.get("/admission-applications", async (req, res) => {
+      try {
+        if (!isAdminRequest(req)) {
+          return res.status(401).send({
+            message: "অনুমতি নেই: সঠিক admin key দরকার",
+          });
+        }
+        const filter = {};
+        if (req.query.status) filter.status = String(req.query.status);
+        const applications = await admissionApplicationsCollection
+          .find(filter)
+          .sort({ createdAt: -1 })
+          .limit(1000)
+          .toArray();
+        res.send(applications);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.patch("/admission-applications/:id", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const status = String(req.body?.status || "");
+        if (!["pending", "approved", "rejected"].includes(status)) {
+          return res.status(400).send({ message: "সঠিক অবস্থা দিন" });
+        }
+        const result = await admissionApplicationsCollection.updateOne(
+          { _id: new ObjectId(req.params.id) },
+          { $set: { status, updatedAt: new Date() } }
+        );
+        if (!result.matchedCount) {
+          return res.status(404).send({ message: "আবেদনটি পাওয়া যায়নি" });
+        }
+        res.send({ message: "আবেদনের অবস্থা হালনাগাদ হয়েছে", status });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.delete("/admission-applications/:id", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const result = await admissionApplicationsCollection.deleteOne({
+          _id: new ObjectId(req.params.id),
+        });
+        if (!result.deletedCount) {
+          return res.status(404).send({ message: "আবেদনটি পাওয়া যায়নি" });
+        }
+        res.send({ message: "আবেদনটি মুছে ফেলা হয়েছে" });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
       }
     });
 
