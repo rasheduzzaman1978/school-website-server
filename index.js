@@ -142,37 +142,135 @@ const updatePositions = async (
 const normalizeName = (name) =>
   typeof name === "string" ? name.trim() : name;
 
-// Student ID-র canonical রূপ: YYYY-NNNN
-// 2027-1, 2027-001, ২০২৭-০০১, 20270001 — সবই হবে 2027-0001
-// YYYY+serial pattern-এ না মিললে (যেমন পুরনো demo ID 2025-3-K-001)
-// ID যেমন আছে তেমনই থাকে (শুধু বাংলা সংখ্যা ইংরেজি হয়ে যায়)
+// Student ID-র canonical রূপ: YYYYNNNN (8 digit, হাইফেন ছাড়া)
+// যেমন 20260001 (বাংলায় দেখানো হয় ২০২৬০০০১)
+// Shorthand-ও চলবে — সবই একই canonical ID হবে:
+//   261, 2601, 26001, 260001, 20260001, 2026-0001,
+//   ২৬১, ২৬০১, ২৬০০১, ২৬০০০১, ২০২৬০০০১, ২০২৬-০০০১ -> 20260001
+// নিয়ম: বাংলা সংখ্যা ইংরেজি হয়, সংখ্যা ছাড়া বাকি সব বাদ যায়;
+//   "20" দিয়ে শুরু ও কমপক্ষে 5 digit হলে প্রথম 4 digit বছর,
+//   বাকিটা serial; নাহলে 3-6 digit হলে প্রথম 2 digit দিয়ে
+//   বছর (20YY), বাকিটা serial। Serial 4 digit-এ pad হয়।
+// বছর 2015-2099 ও serial 1-9999 না হলে null (অবৈধ ID)
 const normalizeStudentId = (studentId) => {
   if (studentId === undefined || studentId === null) {
-    return studentId;
+    return null;
   }
 
-  const converted = toEnglishDigits(String(studentId).trim());
+  const digits = toEnglishDigits(String(studentId)).replace(
+    /\D/g,
+    ""
+  );
 
-  // হাইফেন/ফাঁকা জায়গা বাদ দিয়ে YYYY + serial কিনা যাচাই
-  const compact = converted.replace(/[\s\-–—]/g, "");
-  const match = /^(\d{4})(\d+)$/.exec(compact);
-
-  if (!match) {
-    return converted;
+  let year;
+  let serialDigits;
+  if (digits.startsWith("20") && digits.length >= 5) {
+    year = Number(digits.slice(0, 4));
+    serialDigits = digits.slice(4);
+  } else if (digits.length >= 3 && digits.length <= 6) {
+    year = 2000 + Number(digits.slice(0, 2));
+    serialDigits = digits.slice(2);
+  } else {
+    return null;
   }
 
-  const year = match[1];
-  const serial = Number(match[2]);
+  const serial = Number(serialDigits);
+  if (
+    year < 2015 ||
+    year > 2099 ||
+    !Number.isInteger(serial) ||
+    serial < 1 ||
+    serial > 9999
+  ) {
+    return null;
+  }
 
-  return `${year}-${String(serial).padStart(4, "0")}`;
+  return `${year}${String(serial).padStart(4, "0")}`;
 };
 
-// "2027-0001" ধরনের ID থেকে ভর্তির বছর বের করা
+// Canonical ID (20260001) থেকে ভর্তির বছর বের করা;
+// shorthand/পুরনো হাইফেনসহ ID দিলেও normalize করে বছর মেলে
 const parseAdmissionYear = (studentId) => {
-  const match = /^(\d{4})-\d{4}$/.exec(
-    String(studentId || "").trim()
-  );
-  return match ? Number(match[1]) : undefined;
+  const normalized = normalizeStudentId(studentId);
+  return normalized
+    ? Number(normalized.slice(0, 4))
+    : undefined;
+};
+
+// পুরনো হাইফেনসহ studentId (2026-0001) canonical রূপে
+// (20260001) রূপান্তরের idempotent startup migration।
+// প্রতিবার boot-এ চলে; ইতিমধ্যে রূপান্তরিত থাকলে no-op।
+// Unique-indexed collection-এ target ID আগে থেকে থাকলে বা
+// দুটি record একই target-এ গেলে সেই record বাদ (skip) যায়।
+// Log-এ শুধু সংখ্যা থাকে, কোনো ব্যক্তিগত তথ্য নয়।
+const migrateStudentIds = async (
+  collection,
+  collectionName,
+  { unique = false } = {}
+) => {
+  try {
+    const docs = await collection
+      .find(
+        { studentId: { $exists: true, $ne: null } },
+        { projection: { studentId: 1 } }
+      )
+      .toArray();
+
+    const existingIds = new Set(
+      docs.map((doc) => String(doc.studentId))
+    );
+    const claimedTargets = new Set();
+    const operations = [];
+    let skippedConflicts = 0;
+    let skippedInvalid = 0;
+
+    for (const doc of docs) {
+      const normalized = normalizeStudentId(doc.studentId);
+      if (!normalized) {
+        skippedInvalid += 1;
+        continue;
+      }
+      if (normalized === doc.studentId) {
+        continue;
+      }
+      if (
+        unique &&
+        (existingIds.has(normalized) ||
+          claimedTargets.has(normalized))
+      ) {
+        skippedConflicts += 1;
+        continue;
+      }
+      claimedTargets.add(normalized);
+      operations.push({
+        updateOne: {
+          filter: { _id: doc._id, studentId: doc.studentId },
+          update: { $set: { studentId: normalized } },
+        },
+      });
+    }
+
+    let updated = 0;
+    if (operations.length > 0) {
+      const result = await collection.bulkWrite(operations, {
+        ordered: false,
+      });
+      updated = result.modifiedCount;
+    }
+
+    console.log(
+      `[student-id-migration] ${collectionName}: ` +
+        `scanned=${docs.length} updated=${updated} ` +
+        `skippedConflicts=${skippedConflicts} ` +
+        `skippedInvalid=${skippedInvalid}`
+    );
+  } catch (error) {
+    // Migration ব্যর্থ হলেও server চালু থাকে; পরের boot-এ আবার চেষ্টা হবে
+    console.error(
+      `[student-id-migration] ${collectionName}: failed ` +
+        `(code=${error.code ?? "unknown"})`
+    );
+  }
 };
 
 // বছর string আকারে এলে সংখ্যায় রূপান্তর
@@ -518,6 +616,18 @@ async function run() {
       academicYear: 1,
       examName: 1,
     });
+
+    // পুরনো হাইফেনসহ ID canonical রূপে রূপান্তর
+    // (idempotent; route চালুর আগেই শেষ হয়)
+    await migrateStudentIds(studentsCollection, "students", {
+      unique: true,
+    });
+    await migrateStudentIds(
+      studentInfoCollection,
+      "student-info",
+      { unique: true }
+    );
+    await migrateStudentIds(resultsCollection, "results");
 
     console.log("MongoDB Connected Successfully!");
 
@@ -1278,9 +1388,15 @@ async function run() {
         let restoredCount = 0;
         let missingCount = 0;
         for (const doc of log.snapshot || []) {
+          // পুরনো snapshot-এ হাইফেনসহ ID থাকতে পারে
+          const restoredDoc = {
+            ...doc,
+            studentId:
+              normalizeStudentId(doc.studentId) ?? doc.studentId,
+          };
           const result = await studentInfoCollection.replaceOne(
-            { studentId: doc.studentId },
-            doc
+            { studentId: restoredDoc.studentId },
+            restoredDoc
           );
           if (result.matchedCount > 0) {
             restoredCount += 1;
@@ -1644,13 +1760,28 @@ async function run() {
         const newStudents = [];
         const skipped = [];
 
-        for (const doc of docs) {
+        for (const [index, doc] of docs.entries()) {
           const skipInfo = {
             studentId: doc.studentId || null,
             name: doc.name || null,
             academicYear: doc.academicYear ?? null,
             examName: doc.examName || null,
           };
+
+          // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
+          const rawStudentId = req.body[index]?.studentId;
+          if (
+            rawStudentId !== undefined &&
+            rawStudentId !== null &&
+            rawStudentId !== "" &&
+            !doc.studentId
+          ) {
+            skipped.push({
+              ...skipInfo,
+              reason: "সঠিক শিক্ষার্থী আইডি দিন",
+            });
+            continue;
+          }
 
           // Registry/student-info-তে একই ID অন্য নামে থাকলে বাদ
           if (doc.studentId && doc.name) {
@@ -1894,6 +2025,18 @@ async function run() {
       try {
         const newResult = buildResultDoc(req.body || {});
 
+        // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
+        if (
+          req.body?.studentId !== undefined &&
+          req.body?.studentId !== null &&
+          req.body?.studentId !== "" &&
+          !newResult.studentId
+        ) {
+          return res.status(400).send({
+            message: "সঠিক শিক্ষার্থী আইডি দিন",
+          });
+        }
+
         // Registry যাচাই: একই ID অন্য নামে থাকলে আটকানো,
         // না থাকলে auto-create
         if (newResult.studentId && newResult.name) {
@@ -2067,9 +2210,20 @@ async function run() {
           otherFields.roll = coerceNumber(otherFields.roll);
         }
         if (otherFields.studentId !== undefined) {
+          const rawStudentId = otherFields.studentId;
           otherFields.studentId = normalizeStudentId(
-            otherFields.studentId
+            rawStudentId
           );
+          // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
+          if (
+            rawStudentId !== null &&
+            rawStudentId !== "" &&
+            !otherFields.studentId
+          ) {
+            return res.status(400).send({
+              message: "সঠিক শিক্ষার্থী আইডি দিন",
+            });
+          }
         }
 
         // Update Database
