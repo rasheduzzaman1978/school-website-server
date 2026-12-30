@@ -89,7 +89,7 @@ const updatePositions = async (
 ) => {
   // একই শ্রেণি, শাখা, পরীক্ষা ও শিক্ষাবর্ষ
   const groupQuery = {
-    class: student.class,
+    className: student.className,
     section: student.section,
     examName: student.examName,
     academicYear: student.academicYear,
@@ -448,8 +448,8 @@ const minimalStudentInfoDoc = (resultDoc) => {
   if (resultDoc.motherName !== undefined) {
     doc.motherName = resultDoc.motherName;
   }
-  if (resultDoc.class !== undefined) {
-    doc.currentClass = normalizeClassName(resultDoc.class);
+  if (resultDoc.className !== undefined) {
+    doc.currentClass = normalizeClassName(resultDoc.className);
   }
   if (resultDoc.section !== undefined) {
     doc.currentSection = resultDoc.section;
@@ -1739,7 +1739,7 @@ async function run() {
         const groups = new Map();
         for (const doc of toInsert) {
           const groupKey = JSON.stringify([
-            doc.class ?? null,
+            doc.className ?? null,
             doc.section ?? null,
             doc.examName ?? null,
             doc.academicYear ?? null,
@@ -1820,7 +1820,7 @@ async function run() {
         const groups = new Map();
         for (const doc of toDelete) {
           const groupKey = JSON.stringify([
-            doc.class ?? null,
+            doc.className ?? null,
             doc.section ?? null,
             doc.examName ?? null,
             doc.academicYear ?? null,
