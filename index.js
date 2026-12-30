@@ -263,6 +263,230 @@ const buildResultDoc = (source = {}) => {
   return doc;
 };
 
+
+// ---------- Student Info Helpers ----------
+
+// শ্রেণির canonical নাম (results-এ ব্যবহৃত বানান অনুযায়ী)
+const CLASS_NAMES = ["প্রথম", "দ্বিতীয়", "তৃতীয়", "চতুর্থ", "পঞ্চম"];
+
+// "দ্বিতীয়" (য + ়) আর "দ্বিতীয়" (য়) — দুই বানানই এক ধরা হয়;
+// সংখ্যা (1, "২", "৩য়") দিলেও canonical নামে রূপান্তর হয়
+const normalizeClassName = (value) => {
+  if (value === undefined || value === null || value === "") {
+    return value;
+  }
+  const text = toEnglishDigits(String(value).trim()).replace(
+    /য\u09bc/g,
+    "য়"
+  );
+  if (CLASS_NAMES.includes(text)) {
+    return text;
+  }
+  const numeric = /^([1-5])(ম|য়|র্থ)?$/.exec(text);
+  if (numeric) {
+    return CLASS_NAMES[Number(numeric[1]) - 1];
+  }
+  return typeof value === "string" ? value.trim() : value;
+};
+
+const classIndexOf = (value) =>
+  CLASS_NAMES.indexOf(normalizeClassName(value));
+
+const STUDENT_INFO_STATUSES = ["active", "graduated", "left"];
+
+// এই field গুলো public GET-এ কখনো যাবে না
+const STUDENT_INFO_PRIVATE_FIELDS = [
+  "fatherMobile",
+  "motherMobile",
+  "village",
+  "remarks",
+];
+
+const STUDENT_INFO_PUBLIC_FIELDS = [
+  "studentId",
+  "name",
+  "gender",
+  "currentClass",
+  "currentSection",
+  "currentRoll",
+  "status",
+  "admissionYear",
+  "academicYear",
+  "fatherName",
+  "motherName",
+];
+
+// Admin যাচাই:
+// - ADMIN_API_KEY env সেট থাকলে x-admin-key header হুবহু মিলতে হবে
+//   (মিললে full field + write; না মিললে public field, write-এ 401)
+// - env সেট না থাকলে write চলবে, কিন্তু private field দেখতে
+//   x-admin-key header (যেকোনো মান) পাঠাতে হবে
+// Key কখনো log/print করা হয় না
+const isAdminRequest = (req) => {
+  const configuredKey = process.env.ADMIN_API_KEY;
+  const providedKey = req.get("x-admin-key");
+  if (configuredKey) {
+    return providedKey === configuredKey;
+  }
+  return providedKey !== undefined && providedKey !== "";
+};
+
+// Write অনুমতি আছে কিনা; না থাকলে 401 পাঠিয়ে false ফেরত দেয়
+const requireWriteAccess = (req, res) => {
+  if (process.env.ADMIN_API_KEY && !isAdminRequest(req)) {
+    res.status(401).send({
+      message: "অনুমতি নেই: সঠিক admin key দরকার",
+    });
+    return false;
+  }
+  return true;
+};
+
+const sanitizeStudentInfo = (doc, req) => {
+  if (!doc) {
+    return doc;
+  }
+  if (isAdminRequest(req)) {
+    return doc;
+  }
+  const publicDoc = { _id: doc._id };
+  for (const field of STUDENT_INFO_PUBLIC_FIELDS) {
+    if (doc[field] !== undefined) {
+      publicDoc[field] = doc[field];
+    }
+  }
+  return publicDoc;
+};
+
+// Body থেকে student-info field বের করা (create/patch/bulk সবার জন্য)
+// বাংলা সংখ্যার roll/year সংখ্যায় রূপান্তর হয়
+const extractStudentInfoFields = (source = {}) => {
+  const fields = {};
+  const stringFields = [
+    "name",
+    "gender",
+    "fatherName",
+    "fatherMobile",
+    "motherName",
+    "motherMobile",
+    "village",
+    "remarks",
+    "currentSection",
+  ];
+  for (const field of stringFields) {
+    if (source[field] !== undefined) {
+      fields[field] =
+        typeof source[field] === "string"
+          ? source[field].trim()
+          : source[field];
+    }
+  }
+  if (source.currentClass !== undefined) {
+    fields.currentClass = normalizeClassName(source.currentClass);
+  }
+  if (source.currentRoll !== undefined) {
+    fields.currentRoll = coerceNumber(source.currentRoll);
+  }
+  if (source.admissionYear !== undefined) {
+    fields.admissionYear = normalizeYear(source.admissionYear);
+  }
+  if (source.academicYear !== undefined) {
+    fields.academicYear = normalizeYear(source.academicYear);
+  }
+  if (source.status !== undefined) {
+    fields.status = source.status;
+  }
+  return fields;
+};
+
+const isValidStatus = (status) =>
+  status === undefined || STUDENT_INFO_STATUSES.includes(status);
+
+// student-info থেকে students registry sync করা
+// (registry-তে না থাকলে তৈরি হয়, থাকলে নামসহ মূল তথ্য হালনাগাদ হয়)
+const syncRegistryFromInfo = async (studentsCollection, info) => {
+  const setFields = { name: normalizeName(info.name) };
+  for (const field of ["fatherName", "motherName", "gender"]) {
+    if (info[field] !== undefined) {
+      setFields[field] = info[field];
+    }
+  }
+  const admissionYear =
+    info.admissionYear !== undefined
+      ? info.admissionYear
+      : parseAdmissionYear(info.studentId);
+  if (admissionYear !== undefined) {
+    setFields.admissionYear = admissionYear;
+  }
+  await studentsCollection.updateOne(
+    { studentId: info.studentId },
+    {
+      $set: setFields,
+      $setOnInsert: {
+        studentId: info.studentId,
+        createdAt: new Date(),
+      },
+    },
+    { upsert: true }
+  );
+};
+
+// Result থেকে minimal student-info তৈরি (শুধু না থাকলেই;
+// থাকলে private field সহ কোনো তথ্যই বদলায় না)
+const minimalStudentInfoDoc = (resultDoc) => {
+  const doc = {
+    studentId: resultDoc.studentId,
+    name: normalizeName(resultDoc.name),
+    status: "active",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+  if (resultDoc.gender !== undefined) doc.gender = resultDoc.gender;
+  if (resultDoc.fatherName !== undefined) {
+    doc.fatherName = resultDoc.fatherName;
+  }
+  if (resultDoc.motherName !== undefined) {
+    doc.motherName = resultDoc.motherName;
+  }
+  if (resultDoc.class !== undefined) {
+    doc.currentClass = normalizeClassName(resultDoc.class);
+  }
+  if (resultDoc.section !== undefined) {
+    doc.currentSection = resultDoc.section;
+  }
+  if (resultDoc.roll !== undefined) {
+    doc.currentRoll = coerceNumber(resultDoc.roll);
+  }
+  if (resultDoc.academicYear !== undefined) {
+    doc.academicYear = normalizeYear(resultDoc.academicYear);
+  }
+  const admissionYear = parseAdmissionYear(resultDoc.studentId);
+  if (admissionYear !== undefined) {
+    doc.admissionYear = admissionYear;
+  }
+  return doc;
+};
+
+const ensureMinimalStudentInfo = async (
+  studentInfoCollection,
+  resultDocs
+) => {
+  const operations = resultDocs
+    .filter((doc) => doc.studentId && doc.name)
+    .map((doc) => ({
+      updateOne: {
+        filter: { studentId: doc.studentId },
+        update: { $setOnInsert: minimalStudentInfoDoc(doc) },
+        upsert: true,
+      },
+    }));
+  if (operations.length > 0) {
+    await studentInfoCollection.bulkWrite(operations, {
+      ordered: false,
+    });
+  }
+};
+
 const BULK_LIMIT = 3000;
 
 async function run() {
@@ -272,9 +496,18 @@ async function run() {
     const db = client.db("school-website");
     const resultsCollection = db.collection("results");
     const studentsCollection = db.collection("students");
+    const studentInfoCollection = db.collection("student-info");
+    const promotionLogsCollection =
+      db.collection("promotion-logs");
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
+      { studentId: 1 },
+      { unique: true }
+    );
+
+    // student-info-তেও একই studentId দুইবার থাকবে না
+    await studentInfoCollection.createIndex(
       { studentId: 1 },
       { unique: true }
     );
@@ -576,6 +809,766 @@ async function run() {
       }
     });
 
+
+    // ---------- Student Info ----------
+
+    // POST: Bulk Add/Update Student Info
+    // একই ID + একই নাম আগে থাকলে দেওয়া field গুলো merge হয়;
+    // অন্য নামে থাকলে বা batch-এর ভেতরে duplicate হলে skip হয়
+    app.post("/student-info/bulk", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        if (!Array.isArray(req.body)) {
+          return res.status(400).send({
+            message: "JSON array পাঠাতে হবে",
+          });
+        }
+        if (req.body.length > BULK_LIMIT) {
+          return res.status(400).send({
+            message: `একবারে সর্বোচ্চ ${BULK_LIMIT}টি শিক্ষার্থীর তথ্য পাঠানো যাবে`,
+          });
+        }
+
+        const ids = req.body
+          .map((item) => normalizeStudentId(item?.studentId))
+          .filter(Boolean);
+
+        const [existingInfos, existingStudents] =
+          await Promise.all([
+            studentInfoCollection
+              .find({ studentId: { $in: ids } })
+              .toArray(),
+            studentsCollection
+              .find({ studentId: { $in: ids } })
+              .toArray(),
+          ]);
+        const infoById = new Map(
+          existingInfos.map((doc) => [doc.studentId, doc])
+        );
+        const registryById = new Map(
+          existingStudents.map((doc) => [doc.studentId, doc])
+        );
+
+        const seenInBatch = new Set();
+        const toInsert = [];
+        const toUpdate = [];
+        const skipped = [];
+
+        for (const item of req.body) {
+          const studentId = normalizeStudentId(item?.studentId);
+          const name = normalizeName(item?.name);
+
+          if (!studentId || !name) {
+            skipped.push({
+              studentId: studentId || null,
+              name: name || null,
+              reason: "studentId ও name দুটোই দরকার",
+            });
+            continue;
+          }
+          if (!isValidStatus(item.status)) {
+            skipped.push({
+              studentId,
+              name,
+              reason:
+                "status হতে হবে active, graduated অথবা left",
+            });
+            continue;
+          }
+          if (seenInBatch.has(studentId)) {
+            skipped.push({
+              studentId,
+              name,
+              reason: "একই আইডি এই তালিকায় একাধিকবার আছে",
+            });
+            continue;
+          }
+          seenInBatch.add(studentId);
+
+          const existingInfo = infoById.get(studentId);
+          const existingRegistry = registryById.get(studentId);
+          const conflictName =
+            existingInfo &&
+            normalizeName(existingInfo.name) !== name
+              ? existingInfo.name
+              : existingRegistry &&
+                  normalizeName(existingRegistry.name) !== name
+                ? existingRegistry.name
+                : null;
+
+          if (conflictName) {
+            skipped.push({
+              studentId,
+              name,
+              reason: idConflictMessage(conflictName),
+              existingName: conflictName,
+            });
+            continue;
+          }
+
+          const fields = extractStudentInfoFields(item);
+          if (existingInfo) {
+            toUpdate.push({
+              studentId,
+              fields: { ...fields, updatedAt: new Date() },
+              merged: { ...existingInfo, ...fields },
+            });
+          } else {
+            const now = new Date();
+            const doc = {
+              studentId,
+              status: "active",
+              ...fields,
+              createdAt: now,
+              updatedAt: now,
+            };
+            if (doc.admissionYear === undefined) {
+              const admissionYear =
+                parseAdmissionYear(studentId);
+              if (admissionYear !== undefined) {
+                doc.admissionYear = admissionYear;
+              }
+            }
+            toInsert.push(doc);
+          }
+        }
+
+        let insertedCount = 0;
+        if (toInsert.length > 0) {
+          const result = await studentInfoCollection.insertMany(
+            toInsert,
+            { ordered: false }
+          );
+          insertedCount = result.insertedCount;
+        }
+
+        let updatedCount = 0;
+        if (toUpdate.length > 0) {
+          const result = await studentInfoCollection.bulkWrite(
+            toUpdate.map((item) => ({
+              updateOne: {
+                filter: { studentId: item.studentId },
+                update: { $set: item.fields },
+              },
+            })),
+            { ordered: false }
+          );
+          updatedCount = result.modifiedCount;
+        }
+
+        // Registry sync (নতুন + হালনাগাদ সবার জন্য)
+        for (const doc of toInsert) {
+          await syncRegistryFromInfo(studentsCollection, doc);
+        }
+        for (const item of toUpdate) {
+          await syncRegistryFromInfo(
+            studentsCollection,
+            item.merged
+          );
+        }
+
+        res
+          .status(insertedCount > 0 ? 201 : 200)
+          .send({
+            message: "Bulk student-info import সম্পন্ন হয়েছে",
+            insertedCount,
+            updatedCount,
+            skippedCount: skipped.length,
+            skipped,
+          });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET: Promotion Preview
+    // ?toYear=2027 (চাইলে &fromYear=2026) — active শিক্ষার্থীদের
+    // প্রস্তাবিত নতুন শ্রেণি; পঞ্চম শ্রেণি -> graduated
+    app.get(
+      "/student-info/promote/preview",
+      async (req, res) => {
+        try {
+          const toYear = normalizeYear(req.query.toYear);
+          if (typeof toYear !== "number") {
+            return res.status(400).send({
+              message: "toYear দরকার (যেমন ?toYear=2027)",
+            });
+          }
+          const fromYear =
+            req.query.fromYear !== undefined
+              ? normalizeYear(req.query.fromYear)
+              : undefined;
+
+          const activeStudents = await studentInfoCollection
+            .find({ status: "active" })
+            .sort({ studentId: 1 })
+            .toArray();
+
+          const eligible = activeStudents.filter((student) => {
+            if (fromYear !== undefined) {
+              return (
+                normalizeYear(student.academicYear) === fromYear
+              );
+            }
+            // ইতিমধ্যে toYear-এ থাকলে আবার প্রমোশন নয়
+            return (
+              student.academicYear === undefined ||
+              normalizeYear(student.academicYear) < toYear
+            );
+          });
+
+          const changes = eligible.map((student) => {
+            const index = classIndexOf(student.currentClass);
+            const base = {
+              studentId: student.studentId,
+              name: student.name,
+              fromClass: student.currentClass ?? null,
+              currentSection: student.currentSection ?? null,
+              currentRoll: student.currentRoll ?? null,
+              academicYear: toYear,
+            };
+            if (index === -1) {
+              return {
+                ...base,
+                currentClass: student.currentClass ?? null,
+                status: "active",
+                warning: "শ্রেণি চেনা যায়নি, হাতে ঠিক করুন",
+              };
+            }
+            if (index === CLASS_NAMES.length - 1) {
+              return {
+                ...base,
+                currentClass: student.currentClass,
+                status: "graduated",
+              };
+            }
+            return {
+              ...base,
+              currentClass: CLASS_NAMES[index + 1],
+              status: "active",
+            };
+          });
+
+          res.send({
+            toYear,
+            fromYear: fromYear ?? null,
+            count: changes.length,
+            graduatedCount: changes.filter(
+              (change) => change.status === "graduated"
+            ).length,
+            changes,
+          });
+        } catch (error) {
+          res.status(500).send({ message: error.message });
+        }
+      }
+    );
+
+    // POST: Apply Promotion
+    // Body: { fromYear, toYear, changes: [{ studentId,
+    //   currentClass, currentSection, currentRoll, status }] }
+    // Active শিক্ষার্থীদের মধ্যে একই class+section+roll duplicate
+    // হলে 409, কিছুই প্রয়োগ হয় না
+    app.post("/student-info/promote", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        const fromYear = normalizeYear(req.body?.fromYear);
+        const toYear = normalizeYear(req.body?.toYear);
+        const changes = req.body?.changes;
+
+        if (typeof toYear !== "number") {
+          return res.status(400).send({
+            message: "toYear দরকার (যেমন 2027)",
+          });
+        }
+        if (!Array.isArray(changes) || changes.length === 0) {
+          return res.status(400).send({
+            message: "changes array পাঠাতে হবে",
+          });
+        }
+        if (changes.length > BULK_LIMIT) {
+          return res.status(400).send({
+            message: `একবারে সর্বোচ্চ ${BULK_LIMIT}টি পরিবর্তন পাঠানো যাবে`,
+          });
+        }
+
+        const allStudents = await studentInfoCollection
+          .find()
+          .toArray();
+        const byId = new Map(
+          allStudents.map((doc) => [doc.studentId, doc])
+        );
+
+        const seenChangeIds = new Set();
+        const unknownIds = [];
+        const prepared = [];
+
+        for (const change of changes) {
+          const studentId = normalizeStudentId(
+            change?.studentId
+          );
+          if (!studentId || seenChangeIds.has(studentId)) {
+            return res.status(400).send({
+              message:
+                "changes-এ প্রতিটি studentId একবারই থাকতে হবে",
+              studentId: studentId || null,
+            });
+          }
+          seenChangeIds.add(studentId);
+
+          const existing = byId.get(studentId);
+          if (!existing) {
+            unknownIds.push(studentId);
+            continue;
+          }
+          if (!isValidStatus(change.status)) {
+            return res.status(400).send({
+              message:
+                "status হতে হবে active, graduated অথবা left",
+              studentId,
+            });
+          }
+
+          const fields = { academicYear: toYear };
+          if (change.currentClass !== undefined) {
+            fields.currentClass = normalizeClassName(
+              change.currentClass
+            );
+          }
+          if (change.currentSection !== undefined) {
+            fields.currentSection =
+              typeof change.currentSection === "string"
+                ? change.currentSection.trim()
+                : change.currentSection;
+          }
+          if (change.currentRoll !== undefined) {
+            fields.currentRoll = coerceNumber(
+              change.currentRoll
+            );
+          }
+          if (change.status !== undefined) {
+            fields.status = change.status;
+          }
+          prepared.push({ studentId, existing, fields });
+        }
+
+        if (unknownIds.length > 0) {
+          return res.status(400).send({
+            message: "কিছু studentId পাওয়া যায়নি, কিছুই প্রয়োগ হয়নি",
+            unknownIds,
+          });
+        }
+
+        // পরিবর্তনের পরের অবস্থায় duplicate class+section+roll যাচাই
+        const finalById = new Map(
+          allStudents.map((doc) => [doc.studentId, { ...doc }])
+        );
+        for (const item of prepared) {
+          Object.assign(finalById.get(item.studentId), item.fields);
+        }
+
+        const rollGroups = new Map();
+        for (const doc of finalById.values()) {
+          if (doc.status !== "active") continue;
+          if (
+            doc.currentClass === undefined ||
+            doc.currentClass === null ||
+            doc.currentClass === "" ||
+            doc.currentSection === undefined ||
+            doc.currentSection === null ||
+            doc.currentSection === "" ||
+            doc.currentRoll === undefined ||
+            doc.currentRoll === null ||
+            doc.currentRoll === ""
+          ) {
+            continue;
+          }
+          const key = [
+            normalizeClassName(doc.currentClass),
+            String(doc.currentSection).trim(),
+            String(coerceNumber(doc.currentRoll)),
+          ].join("|");
+          if (!rollGroups.has(key)) rollGroups.set(key, []);
+          rollGroups.get(key).push(doc);
+        }
+
+        const conflicts = [...rollGroups.values()]
+          .filter((group) => group.length > 1)
+          .map((group) => ({
+            currentClass: group[0].currentClass,
+            currentSection: group[0].currentSection,
+            currentRoll: group[0].currentRoll,
+            students: group.map((doc) => ({
+              studentId: doc.studentId,
+              name: doc.name,
+            })),
+          }));
+
+        if (conflicts.length > 0) {
+          return res.status(409).send({
+            message:
+              "একই শ্রেণি, শাখা ও রোলে একাধিক শিক্ষার্থী হয়ে যাচ্ছে, কিছুই প্রয়োগ হয়নি",
+            conflicts,
+          });
+        }
+
+        // প্রয়োগের আগের snapshot (undo-র জন্য)
+        const snapshot = prepared.map((item) => item.existing);
+        const logResult =
+          await promotionLogsCollection.insertOne({
+            createdAt: new Date(),
+            fromYear:
+              typeof fromYear === "number" ? fromYear : null,
+            toYear,
+            changeCount: prepared.length,
+            snapshot,
+            undone: false,
+          });
+
+        const now = new Date();
+        await studentInfoCollection.bulkWrite(
+          prepared.map((item) => ({
+            updateOne: {
+              filter: { studentId: item.studentId },
+              update: {
+                $set: { ...item.fields, updatedAt: now },
+              },
+            },
+          })),
+          { ordered: false }
+        );
+
+        res.send({
+          message: "প্রমোশন সম্পন্ন হয়েছে",
+          promotedCount: prepared.filter(
+            (item) =>
+              (item.fields.status ?? item.existing.status) ===
+              "active"
+          ).length,
+          graduatedCount: prepared.filter(
+            (item) => item.fields.status === "graduated"
+          ).length,
+          changedCount: prepared.length,
+          toYear,
+          logId: logResult.insertedId,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST: Undo Last Promotion (শেষ snapshot ফিরিয়ে আনা)
+    app.post("/student-info/promote/undo", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        const log = await promotionLogsCollection.findOne(
+          { undone: { $ne: true } },
+          { sort: { createdAt: -1 } }
+        );
+
+        if (!log) {
+          return res.status(404).send({
+            message: "ফিরিয়ে আনার মতো কোনো প্রমোশন নেই",
+          });
+        }
+
+        let restoredCount = 0;
+        let missingCount = 0;
+        for (const doc of log.snapshot || []) {
+          const result = await studentInfoCollection.replaceOne(
+            { studentId: doc.studentId },
+            doc
+          );
+          if (result.matchedCount > 0) {
+            restoredCount += 1;
+          } else {
+            missingCount += 1;
+          }
+        }
+
+        await promotionLogsCollection.updateOne(
+          { _id: log._id },
+          { $set: { undone: true, undoneAt: new Date() } }
+        );
+
+        res.send({
+          message: "শেষ প্রমোশন ফিরিয়ে আনা হয়েছে",
+          restoredCount,
+          missingCount,
+          toYear: log.toYear,
+          logId: log._id,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET: All Student Info
+    // Filters: ?class=&section=&status=&year=
+    // (currentClass/currentSection/academicYear নামেও চলবে)
+    app.get("/student-info", async (req, res) => {
+      try {
+        const query = {};
+        const classFilter =
+          req.query.class ?? req.query.currentClass;
+        if (classFilter !== undefined) {
+          query.currentClass = normalizeClassName(classFilter);
+        }
+        const sectionFilter =
+          req.query.section ?? req.query.currentSection;
+        if (sectionFilter !== undefined) {
+          query.currentSection = sectionFilter;
+        }
+        if (req.query.status !== undefined) {
+          query.status = req.query.status;
+        }
+        const yearFilter =
+          req.query.year ?? req.query.academicYear;
+        if (yearFilter !== undefined) {
+          const year = normalizeYear(yearFilter);
+          query.academicYear = { $in: [year, String(year)] };
+        }
+
+        const students = await studentInfoCollection
+          .find(query)
+          .toArray();
+
+        students.sort((a, b) => {
+          const classDiff =
+            classIndexOf(a.currentClass) -
+            classIndexOf(b.currentClass);
+          if (classDiff !== 0) return classDiff;
+          const sectionDiff = String(
+            a.currentSection || ""
+          ).localeCompare(String(b.currentSection || ""));
+          if (sectionDiff !== 0) return sectionDiff;
+          const rollDiff =
+            (Number(a.currentRoll) || 0) -
+            (Number(b.currentRoll) || 0);
+          if (rollDiff !== 0) return rollDiff;
+          return String(a.studentId).localeCompare(
+            String(b.studentId)
+          );
+        });
+
+        res.send(
+          students.map((doc) => sanitizeStudentInfo(doc, req))
+        );
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET: Single Student Info
+    app.get("/student-info/:studentId", async (req, res) => {
+      try {
+        const studentId = normalizeStudentId(
+          req.params.studentId
+        );
+        const student = await studentInfoCollection.findOne({
+          studentId,
+        });
+        if (!student) {
+          return res.status(404).send({
+            message: "শিক্ষার্থীর তথ্য পাওয়া যায়নি",
+          });
+        }
+        res.send(sanitizeStudentInfo(student, req));
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST: Add Student Info
+    // একই ID + একই নাম আগে থাকলে দেওয়া তথ্য merge হয়ে হালনাগাদ হয়
+    // (যেমন result থেকে তৈরি minimal record পূরণ করা);
+    // অন্য নামে থাকলে 409
+    app.post("/student-info", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        const studentId = normalizeStudentId(req.body?.studentId);
+        const name = normalizeName(req.body?.name);
+
+        if (!studentId || !name) {
+          return res.status(400).send({
+            message: "studentId ও name দুটোই দরকার",
+          });
+        }
+        if (!isValidStatus(req.body.status)) {
+          return res.status(400).send({
+            message: "status হতে হবে active, graduated অথবা left",
+          });
+        }
+
+        const [existingInfo, existingRegistry] =
+          await Promise.all([
+            studentInfoCollection.findOne({ studentId }),
+            studentsCollection.findOne({ studentId }),
+          ]);
+
+        const conflictName =
+          existingInfo &&
+          normalizeName(existingInfo.name) !== name
+            ? existingInfo.name
+            : existingRegistry &&
+                normalizeName(existingRegistry.name) !== name
+              ? existingRegistry.name
+              : null;
+
+        if (conflictName) {
+          return res.status(409).send({
+            message: idConflictMessage(conflictName),
+            existingName: conflictName,
+          });
+        }
+
+        const fields = extractStudentInfoFields(req.body);
+        const now = new Date();
+
+        if (existingInfo) {
+          await studentInfoCollection.updateOne(
+            { studentId },
+            { $set: { ...fields, updatedAt: now } }
+          );
+          const updated = await studentInfoCollection.findOne({
+            studentId,
+          });
+          await syncRegistryFromInfo(studentsCollection, updated);
+          return res.status(200).send({
+            message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
+            student: sanitizeStudentInfo(updated, req),
+          });
+        }
+
+        const doc = {
+          studentId,
+          status: "active",
+          ...fields,
+          createdAt: now,
+          updatedAt: now,
+        };
+        if (doc.admissionYear === undefined) {
+          const admissionYear = parseAdmissionYear(studentId);
+          if (admissionYear !== undefined) {
+            doc.admissionYear = admissionYear;
+          }
+        }
+
+        try {
+          await studentInfoCollection.insertOne(doc);
+        } catch (error) {
+          if (error.code === 11000) {
+            const raced = await studentInfoCollection.findOne({
+              studentId,
+            });
+            if (
+              raced &&
+              normalizeName(raced.name) !== name
+            ) {
+              return res.status(409).send({
+                message: idConflictMessage(raced.name),
+                existingName: raced.name,
+              });
+            }
+            return res.status(200).send({
+              message: "এই আইডির শিক্ষার্থী ইতিমধ্যে রয়েছে",
+              student: sanitizeStudentInfo(raced, req),
+            });
+          }
+          throw error;
+        }
+
+        await syncRegistryFromInfo(studentsCollection, doc);
+
+        res.status(201).send({
+          message: "শিক্ষার্থীর তথ্য যোগ করা হয়েছে",
+          student: sanitizeStudentInfo(doc, req),
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // PATCH: Update Student Info
+    app.patch("/student-info/:studentId", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        const studentId = normalizeStudentId(
+          req.params.studentId
+        );
+        const existing = await studentInfoCollection.findOne({
+          studentId,
+        });
+        if (!existing) {
+          return res.status(404).send({
+            message: "শিক্ষার্থীর তথ্য পাওয়া যায়নি",
+          });
+        }
+        if (!isValidStatus(req.body?.status)) {
+          return res.status(400).send({
+            message: "status হতে হবে active, graduated অথবা left",
+          });
+        }
+
+        const fields = extractStudentInfoFields(req.body || {});
+        if (fields.name !== undefined && !fields.name) {
+          return res.status(400).send({
+            message: "name খালি রাখা যাবে না",
+          });
+        }
+
+        if (Object.keys(fields).length > 0) {
+          await studentInfoCollection.updateOne(
+            { studentId },
+            { $set: { ...fields, updatedAt: new Date() } }
+          );
+        }
+
+        const updated = await studentInfoCollection.findOne({
+          studentId,
+        });
+        await syncRegistryFromInfo(studentsCollection, updated);
+
+        res.send({
+          message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
+          student: sanitizeStudentInfo(updated, req),
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // DELETE: Remove Student Info
+    // (শুধু তথ্য মোছে; result ও registry মোছে না)
+    app.delete("/student-info/:studentId", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+
+        const studentId = normalizeStudentId(
+          req.params.studentId
+        );
+        const result = await studentInfoCollection.deleteOne({
+          studentId,
+        });
+        if (result.deletedCount === 0) {
+          return res.status(404).send({
+            message: "শিক্ষার্থীর তথ্য পাওয়া যায়নি",
+          });
+        }
+        res.send({
+          message: "শিক্ষার্থীর তথ্য মুছে ফেলা হয়েছে",
+          deletedCount: result.deletedCount,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
     // ---------- Results ----------
 
     // POST: Bulk Add Results
@@ -612,6 +1605,14 @@ async function run() {
             student.studentId,
             student,
           ])
+        );
+
+        // student-info-তে আগে থেকে থাকা শিক্ষার্থী (নাম যাচাইয়ের জন্য)
+        const existingInfos = await studentInfoCollection
+          .find({ studentId: { $in: ids } })
+          .toArray();
+        const infoById = new Map(
+          existingInfos.map((doc) => [doc.studentId, doc])
         );
 
         // আগে থেকে থাকা Result (duplicate যাচাইয়ের জন্য)
@@ -651,8 +1652,22 @@ async function run() {
             examName: doc.examName || null,
           };
 
-          // Registry-তে একই ID অন্য নামে থাকলে বাদ
+          // Registry/student-info-তে একই ID অন্য নামে থাকলে বাদ
           if (doc.studentId && doc.name) {
+            const existingInfo = infoById.get(doc.studentId);
+            if (
+              existingInfo &&
+              normalizeName(existingInfo.name) !==
+                normalizeName(doc.name)
+            ) {
+              skipped.push({
+                ...skipInfo,
+                reason: idConflictMessage(existingInfo.name),
+                existingName: existingInfo.name,
+              });
+              continue;
+            }
+
             const existing = knownById.get(doc.studentId);
 
             if (
@@ -736,6 +1751,12 @@ async function run() {
         for (const groupDoc of groups.values()) {
           await updatePositions(resultsCollection, groupDoc);
         }
+
+        // যাদের student-info নেই, তাদের minimal record তৈরি
+        await ensureMinimalStudentInfo(
+          studentInfoCollection,
+          toInsert
+        );
 
         res.status(insertedCount > 0 ? 201 : 200).send({
           message: "Bulk result import সম্পন্ন হয়েছে",
@@ -876,6 +1897,22 @@ async function run() {
         // Registry যাচাই: একই ID অন্য নামে থাকলে আটকানো,
         // না থাকলে auto-create
         if (newResult.studentId && newResult.name) {
+          const existingInfo =
+            await studentInfoCollection.findOne({
+              studentId: newResult.studentId,
+            });
+
+          if (
+            existingInfo &&
+            normalizeName(existingInfo.name) !==
+              normalizeName(newResult.name)
+          ) {
+            return res.status(409).send({
+              message: idConflictMessage(existingInfo.name),
+              existingName: existingInfo.name,
+            });
+          }
+
           const existingStudent =
             await studentsCollection.findOne({
               studentId: newResult.studentId,
@@ -958,6 +1995,11 @@ async function run() {
         const updatedResult = await resultsCollection.findOne({
           _id: result.insertedId,
         });
+
+        // student-info না থাকলে minimal record তৈরি
+        await ensureMinimalStudentInfo(studentInfoCollection, [
+          newResult,
+        ]);
 
         res.status(201).send({
           message: "Result added successfully",
