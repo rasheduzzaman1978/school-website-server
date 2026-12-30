@@ -142,6 +142,34 @@ const updatePositions = async (
 const normalizeName = (name) =>
   typeof name === "string" ? name.trim() : name;
 
+// 8 digit-এর বেশি ID দিলে এই বার্তা দেখানো হয়
+const STUDENT_ID_TOO_LONG_MESSAGE =
+  "আইডি সর্বোচ্চ ৮ ডিজিটের হবে (যেমন: ২০২৬০০০১)";
+
+// ID প্রয়োজনের চেয়ে লম্বা কিনা: বাংলা সংখ্যা ইংরেজি করে ও
+// হাইফেন/ফাঁকা জায়গাসহ সংখ্যা ছাড়া বাকি সব বাদ দিয়ে
+// digit 8-এর বেশি হলে (যেমন 202600001) লম্বা ধরা হয়।
+// Shorthand-এ (YY + serial) serial সর্বোচ্চ 4 digit, তাই
+// 7 digit shorthand (যেমন 2600001, serial 00001) canonical
+// রূপে 9 digit হয়ে যায় বলে সেটাও লম্বা ধরা হয়।
+const isStudentIdTooLong = (studentId) => {
+  if (studentId === undefined || studentId === null) {
+    return false;
+  }
+  const digits = toEnglishDigits(String(studentId)).replace(
+    /\D/g,
+    ""
+  );
+  if (digits.length > 8) {
+    return true;
+  }
+  return (
+    digits.length === 7 &&
+    !digits.startsWith("20") &&
+    Number(digits.slice(0, 2)) >= 15
+  );
+};
+
 // Student ID-র canonical রূপ: YYYYNNNN (8 digit, হাইফেন ছাড়া)
 // যেমন 20260001 (বাংলায় দেখানো হয় ২০২৬০০০১)
 // Shorthand-ও চলবে — সবই একই canonical ID হবে:
@@ -162,6 +190,11 @@ const normalizeStudentId = (studentId) => {
     ""
   );
 
+  // 8 digit-এর বেশি হলে অবৈধ (যেমন 202600001 -> 20260001 নয়)
+  if (digits.length > 8) {
+    return null;
+  }
+
   let year;
   let serialDigits;
   if (digits.startsWith("20") && digits.length >= 5) {
@@ -176,6 +209,7 @@ const normalizeStudentId = (studentId) => {
 
   const serial = Number(serialDigits);
   if (
+    serialDigits.length > 4 ||
     year < 2015 ||
     year > 2099 ||
     !Number.isInteger(serial) ||
@@ -671,6 +705,14 @@ async function run() {
           const studentId = normalizeStudentId(item?.studentId);
           const name = normalizeName(item?.name);
 
+          if (isStudentIdTooLong(item?.studentId)) {
+            skipped.push({
+              studentId: String(item.studentId),
+              name: name || null,
+              reason: STUDENT_ID_TOO_LONG_MESSAGE,
+            });
+            continue;
+          }
           if (!studentId || !name) {
             skipped.push({
               studentId: studentId || null,
@@ -741,6 +783,11 @@ async function run() {
     // GET: Single Student
     app.get("/students/:studentId", async (req, res) => {
       try {
+        if (isStudentIdTooLong(req.params.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -766,6 +813,11 @@ async function run() {
     // POST: Add New Student
     app.post("/students", async (req, res) => {
       try {
+        if (isStudentIdTooLong(req.body?.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(req.body.studentId);
         const name = normalizeName(req.body.name);
 
@@ -835,6 +887,14 @@ async function run() {
     // PATCH: Update Student
     app.patch("/students/:studentId", async (req, res) => {
       try {
+        if (
+          isStudentIdTooLong(req.params.studentId) ||
+          isStudentIdTooLong(req.body?.studentId)
+        ) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -894,6 +954,11 @@ async function run() {
     // DELETE: Remove Student (তার Result মুছে যায় না)
     app.delete("/students/:studentId", async (req, res) => {
       try {
+        if (isStudentIdTooLong(req.params.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -969,6 +1034,14 @@ async function run() {
           const studentId = normalizeStudentId(item?.studentId);
           const name = normalizeName(item?.name);
 
+          if (isStudentIdTooLong(item?.studentId)) {
+            skipped.push({
+              studentId: String(item.studentId),
+              name: name || null,
+              reason: STUDENT_ID_TOO_LONG_MESSAGE,
+            });
+            continue;
+          }
           if (!studentId || !name) {
             skipped.push({
               studentId: studentId || null,
@@ -1216,6 +1289,12 @@ async function run() {
         const prepared = [];
 
         for (const change of changes) {
+          if (isStudentIdTooLong(change?.studentId)) {
+            return res.status(400).send({
+              message: STUDENT_ID_TOO_LONG_MESSAGE,
+              studentId: String(change.studentId),
+            });
+          }
           const studentId = normalizeStudentId(
             change?.studentId
           );
@@ -1481,6 +1560,11 @@ async function run() {
     // GET: Single Student Info
     app.get("/student-info/:studentId", async (req, res) => {
       try {
+        if (isStudentIdTooLong(req.params.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -1506,6 +1590,11 @@ async function run() {
       try {
         if (!requireWriteAccess(req, res)) return;
 
+        if (isStudentIdTooLong(req.body?.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(req.body?.studentId);
         const name = normalizeName(req.body?.name);
 
@@ -1614,6 +1703,14 @@ async function run() {
       try {
         if (!requireWriteAccess(req, res)) return;
 
+        if (
+          isStudentIdTooLong(req.params.studentId) ||
+          isStudentIdTooLong(req.body?.studentId)
+        ) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -1665,6 +1762,11 @@ async function run() {
       try {
         if (!requireWriteAccess(req, res)) return;
 
+        if (isStudentIdTooLong(req.params.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const studentId = normalizeStudentId(
           req.params.studentId
         );
@@ -1770,6 +1872,14 @@ async function run() {
 
           // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
           const rawStudentId = req.body[index]?.studentId;
+          if (isStudentIdTooLong(rawStudentId)) {
+            skipped.push({
+              ...skipInfo,
+              studentId: String(rawStudentId),
+              reason: STUDENT_ID_TOO_LONG_MESSAGE,
+            });
+            continue;
+          }
           if (
             rawStudentId !== undefined &&
             rawStudentId !== null &&
@@ -2023,6 +2133,11 @@ async function run() {
     // POST: Add New Result
     app.post("/results", async (req, res) => {
       try {
+        if (isStudentIdTooLong(req.body?.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
+          });
+        }
         const newResult = buildResultDoc(req.body || {});
 
         // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
@@ -2163,6 +2278,12 @@ async function run() {
         if (!ObjectId.isValid(id)) {
           return res.status(400).send({
             message: "Invalid Result ID",
+          });
+        }
+
+        if (isStudentIdTooLong(req.body?.studentId)) {
+          return res.status(400).send({
+            message: STUDENT_ID_TOO_LONG_MESSAGE,
           });
         }
 
