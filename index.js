@@ -43,10 +43,41 @@ const subjectKeys = [
   "others",
 ];
 
+// বাংলা সংখ্যা (০-৯) ইংরেজি সংখ্যায় রূপান্তর
+const bengaliDigits = "০১২৩৪৫৬৭৮৯";
+const toEnglishDigits = (value) =>
+  String(value).replace(/[০-৯]/g, (digit) =>
+    String(bengaliDigits.indexOf(digit))
+  );
+
+// বাংলা/ইংরেজি সংখ্যার string-কে আসল সংখ্যায় রূপান্তর
+// যেমন "৯৮" -> 98, "৯৮.৫" -> 98.5; সংখ্যা না হলে যেমন আছে তেমনই থাকে
+const coerceNumber = (value) => {
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const converted = toEnglishDigits(value.trim());
+    if (/^-?\d+(\.\d+)?$/.test(converted)) {
+      return Number(converted);
+    }
+  }
+  return value;
+};
+
+// সব বিষয়ের নম্বর সংখ্যায় রূপান্তর
+const coerceSubjects = (subjects = {}) => {
+  const coerced = {};
+  for (const [subject, marks] of Object.entries(subjects)) {
+    coerced[subject] = coerceNumber(marks);
+  }
+  return coerced;
+};
+
 // Calculate Total
 const calculateTotal = (subjects = {}) => {
   return subjectKeys.reduce((sum, subject) => {
-    return sum + (Number(subjects[subject]) || 0);
+    return sum + (Number(coerceNumber(subjects[subject])) || 0);
   }, 0);
 };
 
@@ -111,13 +142,6 @@ const updatePositions = async (
 const normalizeName = (name) =>
   typeof name === "string" ? name.trim() : name;
 
-// বাংলা সংখ্যা (০-৯) ইংরেজি সংখ্যায় রূপান্তর
-const bengaliDigits = "০১২৩৪৫৬৭৮৯";
-const toEnglishDigits = (value) =>
-  String(value).replace(/[০-৯]/g, (digit) =>
-    String(bengaliDigits.indexOf(digit))
-  );
-
 // Student ID-র canonical রূপ: YYYY-NNNN
 // 2027-1, 2027-001, ২০২৭-০০১, 20270001 — সবই হবে 2027-0001
 // YYYY+serial pattern-এ না মিললে (যেমন পুরনো demo ID 2025-3-K-001)
@@ -151,10 +175,14 @@ const parseAdmissionYear = (studentId) => {
   return match ? Number(match[1]) : undefined;
 };
 
-// বছর সংখ্যা আকারে এলে সংখ্যায় রূপান্তর (যেমন "2025" -> 2025)
+// বছর string আকারে এলে সংখ্যায় রূপান্তর
+// (যেমন "2025" -> 2025, "২০২৫" -> 2025)
 const normalizeYear = (year) => {
-  if (typeof year === "string" && /^\d+$/.test(year.trim())) {
-    return Number(year.trim());
+  if (typeof year === "string") {
+    const converted = toEnglishDigits(year.trim());
+    if (/^\d+$/.test(converted)) {
+      return Number(converted);
+    }
   }
   return year;
 };
@@ -211,8 +239,13 @@ const buildResultDoc = (source = {}) => {
 
   const doc = {
     ...rest,
-    subjects: source.subjects || {},
+    // বাংলা সংখ্যায় দেওয়া নম্বর সংখ্যায় রূপান্তরিত হয়ে সংরক্ষিত হয়
+    subjects: coerceSubjects(source.subjects || {}),
   };
+
+  if (doc.roll !== undefined) {
+    doc.roll = coerceNumber(doc.roll);
+  }
 
   if (doc.studentId !== undefined && doc.studentId !== null) {
     doc.studentId = normalizeStudentId(doc.studentId);
@@ -964,10 +997,11 @@ async function run() {
         }
 
         // Merge Old and New Subject Marks
-        const updatedSubjects = {
+        // (বাংলা সংখ্যার নম্বর সংখ্যায় রূপান্তরিত হয়)
+        const updatedSubjects = coerceSubjects({
           ...existingResult.subjects,
           ...(req.body.subjects || {}),
-        };
+        });
 
         // Calculate Total Automatically
         const total = calculateTotal(updatedSubjects);
@@ -985,6 +1019,14 @@ async function run() {
         if (otherFields.academicYear !== undefined) {
           otherFields.academicYear = normalizeYear(
             otherFields.academicYear
+          );
+        }
+        if (otherFields.roll !== undefined) {
+          otherFields.roll = coerceNumber(otherFields.roll);
+        }
+        if (otherFields.studentId !== undefined) {
+          otherFields.studentId = normalizeStudentId(
+            otherFields.studentId
           );
         }
 
