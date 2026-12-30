@@ -432,7 +432,28 @@ const STUDENT_INFO_PRIVATE_FIELDS = [
   "motherMobile",
   "village",
   "remarks",
+  // জন্মতারিখ সংবেদনশীল — public GET-এ কখনো যাবে না
+  "dateOfBirth",
 ];
+
+// জন্মতারিখ একরূপ করা: YYYY-MM-DD আকারে সংরক্ষণ।
+// DD-MM-YYYY / DD/MM/YYYY / বাংলা সংখ্যাও চলবে; ভুল হলে undefined
+const normalizeDateOfBirth = (value) => {
+  if (value === undefined || value === null || value === "") return value;
+  const text = toEnglishDigits(String(value).trim());
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text);
+  let y, mo, d;
+  if (m) { y=+m[1]; mo=+m[2]; d=+m[3]; }
+  else {
+    m = /^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/.exec(text);
+    if (!m) return undefined;
+    d=+m[1]; mo=+m[2]; y=+m[3];
+  }
+  const dt = new Date(Date.UTC(y, mo-1, d));
+  if (dt.getUTCFullYear()!==y || dt.getUTCMonth()!==mo-1 || dt.getUTCDate()!==d) return undefined;
+  const pad=(n)=>String(n).padStart(2,"0");
+  return `${y}-${pad(mo)}-${pad(d)}`;
+};
 
 const STUDENT_INFO_PUBLIC_FIELDS = [
   "studentId",
@@ -515,6 +536,10 @@ const extractStudentInfoFields = (source = {}) => {
   }
   if (source.currentClass !== undefined) {
     fields.currentClass = normalizeClassName(source.currentClass);
+  }
+  if (source.dateOfBirth !== undefined) {
+    const dob = normalizeDateOfBirth(source.dateOfBirth);
+    if (dob !== undefined) fields.dateOfBirth = dob;
   }
   if (source.currentRoll !== undefined) {
     fields.currentRoll = coerceNumber(source.currentRoll);
