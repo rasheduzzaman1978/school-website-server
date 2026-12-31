@@ -21,6 +21,35 @@ app.use(cors());
 // Bulk import-এর জন্য বড় JSON body দরকার হতে পারে
 app.use(express.json({ limit: "10mb" }));
 
+// ---------- ইমেইল নোটিফিকেশন (Resend) ----------
+// নতুন ভর্তি আবেদন/বার্তা এলে NOTIFY_EMAIL-এ ইমেইল যাবে।
+// RESEND_API_KEY না থাকলে নীরবে বাদ; ইমেইল ব্যর্থ হলেও জমা ব্যর্থ হবে না।
+const notifyByEmail = (subject, lines) => {
+  const apiKey = process.env.RESEND_API_KEY;
+  if (!apiKey) return;
+  const to = process.env.NOTIFY_EMAIL || "ggps1929@gmail.com";
+  const from = process.env.NOTIFY_FROM || "onboarding@resend.dev";
+  fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: `গয়হাট্টা মডেল সরকারি প্রাথমিক বিদ্যালয় <${from}>`,
+      to: [to],
+      subject,
+      text: lines.join("\n"),
+    }),
+  })
+    .then(async (r) => {
+      if (!r.ok) {
+        console.error("Email notify failed:", r.status, await r.text());
+      }
+    })
+    .catch((e) => console.error("Email notify error:", e.message));
+};
+
 // MongoDB Connection
 const uri = process.env.MONGODB_URI;
 
@@ -2843,6 +2872,19 @@ async function run() {
         const result = await admissionApplicationsCollection.insertOne(doc);
         recent.push(now);
         admissionRateLimit.set(ip, recent);
+        notifyByEmail(
+          `নতুন ভর্তি আবেদন — ${doc.studentNameBn} (${doc.classApplying})`,
+          [
+            "গয়হাট্টা মডেল সরকারি প্রাথমিক বিদ্যালয়ের ওয়েবসাইটে নতুন ভর্তি আবেদন জমা হয়েছে।",
+            "",
+            `শিক্ষার্থীর নাম: ${doc.studentNameBn}`,
+            `ভর্তির শ্রেণি: ${doc.classApplying}`,
+            `মোবাইল: ${doc.motherMobile || doc.fatherMobile}`,
+            `রেফারেন্স নম্বর: ${doc.referenceNo}`,
+            "",
+            "আবেদনের তালিকা দেখুন: https://goyhatta-gps.netlify.app/admissions/applications",
+          ]
+        );
         res.status(201).send({
           message: "আপনার ভর্তি আবেদন সফলভাবে জমা হয়েছে",
           referenceNo: doc.referenceNo,
@@ -2948,6 +2990,19 @@ async function run() {
         const result = await feedbackCollection.insertOne(doc);
         recent.push(now);
         feedbackRateLimit.set(ip, recent);
+        notifyByEmail(
+          `নতুন বার্তা — ${doc.name}${doc.subject ? ` (${doc.subject})` : ""}`,
+          [
+            "গয়হাট্টা মডেল সরকারি প্রাথমিক বিদ্যালয়ের ওয়েবসাইটে নতুন মতামত/বার্তা এসেছে।",
+            "",
+            `নাম: ${doc.name}`,
+            ...(doc.mobile ? [`মোবাইল: ${doc.mobile}`] : []),
+            ...(doc.subject ? [`বিষয়: ${doc.subject}`] : []),
+            `বার্তা: ${doc.message}`,
+            "",
+            "প্রাপ্ত বার্তা দেখুন: https://goyhatta-gps.netlify.app/advice/messages",
+          ]
+        );
         res.status(201).send({
           message: "আপনার বার্তা সফলভাবে পাঠানো হয়েছে। ধন্যবাদ!",
           insertedId: result.insertedId,
