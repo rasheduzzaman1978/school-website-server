@@ -74,6 +74,19 @@ const coerceSubjects = (subjects = {}) => {
   return coerced;
 };
 
+// বিষয়ভিত্তিক নম্বর যাচাই: শুধু সংখ্যা, ০–১০০-এর মধ্যে
+// ভুল থাকলে বাংলায় বার্তা, ঠিক থাকলে null
+const marksValidationError = (subjects = {}) => {
+  for (const [subject, marks] of Object.entries(subjects || {})) {
+    if (marks === "" || marks === null || marks === undefined) continue;
+    const mark = coerceNumber(marks);
+    if (typeof mark !== "number" || !Number.isFinite(mark) || mark < 0 || mark > 100) {
+      return "বিষয়ভিত্তিক নম্বর ০ থেকে ১০০-এর মধ্যে হতে হবে";
+    }
+  }
+  return null;
+};
+
 // Calculate Total
 const calculateTotal = (subjects = {}) => {
   return subjectKeys.reduce((sum, subject) => {
@@ -1997,6 +2010,15 @@ async function run() {
             continue;
           }
 
+          // নম্বর ০–১০০-এর বাইরে হলে বাদ
+          const bulkMarksError = marksValidationError(
+            req.body[index]?.subjects || {}
+          );
+          if (bulkMarksError) {
+            skipped.push({ ...skipInfo, reason: bulkMarksError });
+            continue;
+          }
+
           // Registry/student-info-তে একই ID অন্য নামে থাকলে বাদ
           if (doc.studentId && doc.name) {
             const existingInfo = infoById.get(doc.studentId);
@@ -2242,6 +2264,10 @@ async function run() {
             message: STUDENT_ID_TOO_LONG_MESSAGE,
           });
         }
+        const marksError = marksValidationError(req.body?.subjects || {});
+        if (marksError) {
+          return res.status(400).send({ message: marksError });
+        }
         const newResult = buildResultDoc(req.body || {});
 
         // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
@@ -2404,6 +2430,11 @@ async function run() {
           return res.status(404).send({
             message: "Result not found",
           });
+        }
+
+        const marksError = marksValidationError(req.body.subjects || {});
+        if (marksError) {
+          return res.status(400).send({ message: marksError });
         }
 
         // Merge Old and New Subject Marks
