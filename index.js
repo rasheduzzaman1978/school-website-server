@@ -2572,6 +2572,20 @@ async function run() {
         if (admissionMobileErr) {
           return res.status(400).send({ message: admissionMobileErr });
         }
+        // জন্মনিবন্ধন/আইডি: শুধু সংখ্যা, ১০ অথবা ১৭ ডিজিট
+        for (const [field, label] of [
+          ["birthRegistrationNo", "জন্ম নিবন্ধন নম্বর"],
+          ["fatherNid", "পিতার আইডি নম্বর"],
+          ["motherNid", "মাতার আইডি নম্বর"],
+        ]) {
+          doc[field] = doc[field].replace(/\D/g, "");
+          if (doc[field] && ![10, 17].includes(doc[field].length)) {
+            return res.status(400).send({
+              message: `${label} ১০ অথবা ১৭ ডিজিটের হতে হবে`,
+            });
+          }
+        }
+        doc.siblingsCount = doc.siblingsCount.replace(/\D/g, "").slice(0, 2);
         const validClasses = ["প্রাক-প্রাথমিক ৪+","প্রাক-প্রাথমিক ৫+","প্রথম","দ্বিতীয়","তৃতীয়","চতুর্থ","পঞ্চম","প্রথম শ্রেণি","দ্বিতীয় শ্রেণি","তৃতীয় শ্রেণি","চতুর্থ শ্রেণি","পঞ্চম শ্রেণি"];
         if (!validClasses.includes(doc.classApplying)) {
           return res.status(400).send({ message: "সঠিক শ্রেণি বাছাই করুন" });
