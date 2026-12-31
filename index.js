@@ -545,6 +545,45 @@ const requireWriteAccess = (req, res) => {
   return true;
 };
 
+// ---------- School settings (বিদ্যালয়ের তথ্য) ----------
+// অন্য বিদ্যালয়ও সাইট ব্যবহার করতে পারবে বলে সনদপত্রের হেডারের তথ্য
+// এন্ট্রি দিয়ে বদলানো যায়। কিছু সংরক্ষণ না থাকলে নিচের ডিফল্টই ফিরবে।
+const DEFAULT_SCHOOL_SETTINGS = {
+  name: "গয়হাট্টা মডেল সরকারি প্রাথমিক বিদ্যালয়",
+  address: "গ্রাম: পারকুল, ডাকঘর: গয়হাট্টা-৬৭৬২, উল্লাপাড়া, সিরাজগঞ্জ",
+  established: "১৯২৯",
+  emisCode: "91115010701",
+  schoolCode: "১১৭৮৫৩",
+  email: "ggps1929@gmail.com",
+  logo: null,
+};
+const SCHOOL_SETTINGS_FIELDS = [
+  "name",
+  "address",
+  "established",
+  "emisCode",
+  "schoolCode",
+  "email",
+];
+const publicSchoolSettings = (doc) => {
+  const settings = { ...DEFAULT_SCHOOL_SETTINGS };
+  if (doc) {
+    for (const field of SCHOOL_SETTINGS_FIELDS) {
+      if (typeof doc[field] === "string" && doc[field].trim()) {
+        settings[field] = doc[field];
+      }
+    }
+    settings.logo = doc.logo || null;
+    if (doc.updatedAt) settings.updatedAt = doc.updatedAt;
+  }
+  settings.isDefault =
+    !settings.logo &&
+    SCHOOL_SETTINGS_FIELDS.every(
+      (field) => settings[field] === DEFAULT_SCHOOL_SETTINGS[field]
+    );
+  return settings;
+};
+
 const sanitizeStudentInfo = (doc, req) => {
   if (!doc) {
     return doc;
@@ -716,6 +755,7 @@ async function run() {
       db.collection("promotion-logs");
     const admissionApplicationsCollection =
       db.collection("admissionApplications");
+    const schoolSettingsCollection = db.collection("school-settings");
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
@@ -2723,6 +2763,74 @@ async function run() {
           return res.status(404).send({ message: "আবেদনটি পাওয়া যায়নি" });
         }
         res.send({ message: "আবেদনটি মুছে ফেলা হয়েছে" });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // ---------- School settings ----------
+    // GET সবার জন্য (বিদ্যালয়ের প্রকাশ্য তথ্য); PUT শুধু admin key দিয়ে
+    app.get("/school-settings", async (req, res) => {
+      try {
+        const doc = await schoolSettingsCollection.findOne({
+          _id: "school-settings",
+        });
+        res.send({ success: true, data: publicSchoolSettings(doc) });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.put("/school-settings", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const body = req.body || {};
+        const doc = {};
+        const limits = {
+          name: 200,
+          address: 300,
+          established: 20,
+          emisCode: 30,
+          schoolCode: 30,
+          email: 120,
+        };
+        for (const field of SCHOOL_SETTINGS_FIELDS) {
+          const value =
+            body[field] === undefined || body[field] === null
+              ? ""
+              : String(body[field]).trim().slice(0, limits[field]);
+          if (!value) {
+            return res.status(400).send({
+              message: "বিদ্যালয়ের সব তথ্য (নাম, ঠিকানা, স্থাপিত, EMIS, School Code, Email) দেওয়া আবশ্যক",
+            });
+          }
+          doc[field] = value;
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(doc.email)) {
+          return res.status(400).send({
+            message: "সঠিক Email ঠিকানা দিন",
+          });
+        }
+        if (body.logo === undefined || body.logo === null || body.logo === "") {
+          doc.logo = null;
+        } else if (photoFieldError(body.logo)) {
+          return res.status(400).send({
+            message: "লোগো ছবি সঠিক নয় বা আকারে বেশি বড়",
+          });
+        } else {
+          doc.logo = body.logo;
+        }
+        doc.updatedAt = new Date();
+        await schoolSettingsCollection.updateOne(
+          { _id: "school-settings" },
+          { $set: doc },
+          { upsert: true }
+        );
+        res.send({
+          success: true,
+          message: "বিদ্যালয়ের তথ্য সংরক্ষণ হয়েছে",
+          data: publicSchoolSettings(doc),
+        });
       } catch (error) {
         res.status(500).send({ message: error.message });
       }
