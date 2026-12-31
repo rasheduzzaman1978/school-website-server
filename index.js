@@ -455,6 +455,27 @@ const normalizeDateOfBirth = (value) => {
   return `${y}-${pad(mo)}-${pad(d)}`;
 };
 
+// মোবাইল নম্বর: ঠিক ১১ ডিজিট (01 দিয়ে শুরু), বেশিও না কমও না।
+// বাংলা সংখ্যা চলবে; +880/880 prefix হলে 0 বসিয়ে রূপান্তর।
+const MOBILE_ERROR_MESSAGE =
+  "মোবাইল নম্বর ১১ ডিজিটের হতে হবে (যেমন: ০১৭১৬৬৫১৯৪৬)";
+const normalizeMobileNumber = (value) => {
+  let digits = toEnglishDigits(String(value ?? "")).replace(/[\s\-()]/g, "");
+  if (digits.startsWith("+880")) digits = "0" + digits.slice(4);
+  else if (digits.startsWith("880") && digits.length === 13)
+    digits = "0" + digits.slice(3);
+  return digits;
+};
+const isValidMobileNumber = (value) =>
+  /^01[3-9]\d{8}$/.test(normalizeMobileNumber(value));
+// ভরা থাকলে যাচাই; খালি/undefined হলে ঠিক আছে (ঐচ্ছিক ঘর)
+const mobileFieldError = (value) =>
+  value === undefined || value === null || String(value).trim() === ""
+    ? ""
+    : isValidMobileNumber(value)
+      ? ""
+      : MOBILE_ERROR_MESSAGE;
+
 const STUDENT_INFO_PUBLIC_FIELDS = [
   "studentId",
   "name",
@@ -533,6 +554,9 @@ const extractStudentInfoFields = (source = {}) => {
           ? source[field].trim()
           : source[field];
     }
+  }
+  for (const field of ["fatherMobile", "motherMobile"]) {
+    if (fields[field]) fields[field] = normalizeMobileNumber(fields[field]);
   }
   if (source.currentClass !== undefined) {
     fields.currentClass = normalizeClassName(source.currentClass);
@@ -1086,6 +1110,13 @@ async function run() {
             });
             continue;
           }
+          const bulkMobileErr =
+            mobileFieldError(item.fatherMobile) ||
+            mobileFieldError(item.motherMobile);
+          if (bulkMobileErr) {
+            skipped.push({ studentId, name, reason: bulkMobileErr });
+            continue;
+          }
           if (seenInBatch.has(studentId)) {
             skipped.push({
               studentId,
@@ -1635,6 +1666,12 @@ async function run() {
             message: "status হতে হবে active, graduated অথবা left",
           });
         }
+        const createMobileErr =
+          mobileFieldError(req.body.fatherMobile) ||
+          mobileFieldError(req.body.motherMobile);
+        if (createMobileErr) {
+          return res.status(400).send({ message: createMobileErr });
+        }
 
         const [existingInfo, existingRegistry] =
           await Promise.all([
@@ -1753,6 +1790,12 @@ async function run() {
           return res.status(400).send({
             message: "status হতে হবে active, graduated অথবা left",
           });
+        }
+        const patchMobileErr =
+          mobileFieldError(req.body?.fatherMobile) ||
+          mobileFieldError(req.body?.motherMobile);
+        if (patchMobileErr) {
+          return res.status(400).send({ message: patchMobileErr });
         }
 
         const fields = extractStudentInfoFields(req.body || {});
@@ -2502,9 +2545,11 @@ async function run() {
           doc[field] = cleanAdmissionField(body[field], field === "previousSchool" ? 300 : 200);
         }
         // মোবাইল/আইডি সংখ্যা ইংরেজি ডিজিটে সংরক্ষণ
-        for (const f of ["birthRegistrationNo","fatherNid","motherNid","motherMobile","fatherMobile","siblingsCount"]) {
+        for (const f of ["birthRegistrationNo","fatherNid","motherNid","siblingsCount"]) {
           doc[f] = toEnglishDigits(doc[f]).replace(/[\s-]/g, "");
         }
+        doc.motherMobile = normalizeMobileNumber(doc.motherMobile);
+        doc.fatherMobile = normalizeMobileNumber(doc.fatherMobile);
         const required = [
           ["studentNameBn", "শিক্ষার্থীর নাম (বাংলায়)"],
           ["classApplying", "ভর্তির শ্রেণি"],
@@ -2516,16 +2561,16 @@ async function run() {
             return res.status(400).send({ message: `${label} দেওয়া আবশ্যক` });
           }
         }
-        const mobile = doc.motherMobile || doc.fatherMobile;
-        if (!mobile) {
+        if (!doc.motherMobile && !doc.fatherMobile) {
           return res.status(400).send({
             message: "মায়ের অথবা বাবার মোবাইল নম্বর দেওয়া আবশ্যক",
           });
         }
-        if (!/^01[3-9]\d{8}$/.test(mobile)) {
-          return res.status(400).send({
-            message: "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (যেমন: 01712345678)",
-          });
+        const admissionMobileErr =
+          mobileFieldError(doc.motherMobile) ||
+          mobileFieldError(doc.fatherMobile);
+        if (admissionMobileErr) {
+          return res.status(400).send({ message: admissionMobileErr });
         }
         const validClasses = ["প্রাক-প্রাথমিক ৪+","প্রাক-প্রাথমিক ৫+","প্রথম","দ্বিতীয়","তৃতীয়","চতুর্থ","পঞ্চম","প্রথম শ্রেণি","দ্বিতীয় শ্রেণি","তৃতীয় শ্রেণি","চতুর্থ শ্রেণি","পঞ্চম শ্রেণি"];
         if (!validClasses.includes(doc.classApplying)) {
