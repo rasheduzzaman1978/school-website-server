@@ -6,6 +6,7 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
+const crypto = require("crypto");
 
 const {
   MongoClient,
@@ -545,6 +546,128 @@ const requireWriteAccess = (req, res) => {
   return true;
 };
 
+// ---------- Student PIN (শিক্ষার্থী লগইন পিন) ----------
+// পিন ৬ ডিজিটের সংখ্যা; বাংলা সংখ্যা দিলেও ইংরেজিতে রূপান্তর হয়
+const PIN_FORMAT_MESSAGE = "পিন ৬ ডিজিটের সংখ্যা হতে হবে";
+const normalizePin = (pin) => {
+  if (pin === undefined || pin === null) {
+    return null;
+  }
+  const digits = toEnglishDigits(String(pin).trim());
+  return /^\d{6}$/.test(digits) ? digits : null;
+};
+
+// পিন কখনো plain সংরক্ষণ হয় না: scrypt hash, "salt:hash" (hex) আকারে
+// N=8192: একসাথে শত শত পিন তৈরির (bulk) সময় যুক্তিসংগত রাখতে
+const PIN_SCRYPT_OPTIONS = { N: 8192, r: 8, p: 1 };
+const hashPin = (pin) => {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto
+    .scryptSync(pin, salt, 64, PIN_SCRYPT_OPTIONS)
+    .toString("hex");
+  return `${salt}:${hash}`;
+};
+const verifyPinHash = (pin, pinHash) => {
+  if (typeof pinHash !== "string") {
+    return false;
+  }
+  const [salt, hash] = pinHash.split(":");
+  if (!salt || !hash) {
+    return false;
+  }
+  const expected = Buffer.from(hash, "hex");
+  const actual = crypto.scryptSync(
+    pin,
+    salt,
+    64,
+    PIN_SCRYPT_OPTIONS
+  );
+  return (
+    expected.length === actual.length &&
+    crypto.timingSafeEqual(expected, actual)
+  );
+};
+
+// লগইনের পর frontend-কে দেওয়া token: base64url(payload).base64url(HMAC)
+// Frontend ADMIN_API_KEY দিয়ে signature যাচাই করে, তাই signing key
+// হিসেবে ADMIN_API_KEY-ই ব্যবহার হয় (না থাকলে একই fallback)
+const studentTokenSecret = () =>
+  process.env.ADMIN_API_KEY || "school-pin-secret";
+const signStudentToken = (studentId, mustChange) => {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: studentId,
+      exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60,
+      mustChange: !!mustChange,
+    })
+  ).toString("base64url");
+  const signature = crypto
+    .createHmac("sha256", studentTokenSecret())
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${signature}`;
+};
+// Token যাচাই (internal helper; frontend নিজের মতো করে যাচাই করে)
+const verifyStudentToken = (token) => {
+  if (typeof token !== "string") {
+    return null;
+  }
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) {
+    return null;
+  }
+  const expected = crypto
+    .createHmac("sha256", studentTokenSecret())
+    .update(payload)
+    .digest();
+  const provided = Buffer.from(signature, "base64url");
+  if (
+    expected.length !== provided.length ||
+    !crypto.timingSafeEqual(expected, provided)
+  ) {
+    return null;
+  }
+  try {
+    const data = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    );
+    if (!data.sub || data.exp * 1000 <= Date.now()) {
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  }
+};
+
+// ভুল পিনের সীমা: পরপর ৫ বার ভুল হলে ১৫ মিনিট lock
+const STUDENT_PIN_MAX_ATTEMPTS = 5;
+const STUDENT_PIN_LOCK_MS = 15 * 60 * 1000;
+const isPinLocked = (doc) =>
+  !!(
+    doc?.lockUntil &&
+    new Date(doc.lockUntil).getTime() > Date.now()
+  );
+const registerFailedPinAttempt = async (
+  studentPinsCollection,
+  doc
+) => {
+  const attempts = (doc.attempts || 0) + 1;
+  const update =
+    attempts >= STUDENT_PIN_MAX_ATTEMPTS
+      ? {
+          attempts: 0,
+          lockUntil: new Date(
+            Date.now() + STUDENT_PIN_LOCK_MS
+          ),
+        }
+      : { attempts };
+  await studentPinsCollection.updateOne(
+    { studentId: doc.studentId },
+    { $set: { ...update, updatedAt: new Date() } }
+  );
+};
+
 // ---------- School settings (বিদ্যালয়ের তথ্য) ----------
 // অন্য বিদ্যালয়ও সাইট ব্যবহার করতে পারবে বলে সনদপত্রের হেডারের তথ্য
 // এন্ট্রি দিয়ে বদলানো যায়। কিছু সংরক্ষণ না থাকলে নিচের ডিফল্টই ফিরবে।
@@ -757,6 +880,7 @@ async function run() {
       db.collection("admissionApplications");
     const schoolSettingsCollection = db.collection("school-settings");
     const feedbackCollection = db.collection("feedback-messages");
+    const studentPinsCollection = db.collection("studentPins");
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
@@ -766,6 +890,12 @@ async function run() {
 
     // student-info-তেও একই studentId দুইবার থাকবে না
     await studentInfoCollection.createIndex(
+      { studentId: 1 },
+      { unique: true }
+    );
+
+    // studentPins-এও একই studentId দুইবার থাকবে না
+    await studentPinsCollection.createIndex(
       { studentId: 1 },
       { unique: true }
     );
@@ -796,6 +926,7 @@ async function run() {
     // POST: Bulk Add Students
     app.post("/students/bulk", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (!Array.isArray(req.body)) {
           return res.status(400).send({
             message: "JSON array পাঠাতে হবে",
@@ -939,6 +1070,7 @@ async function run() {
     // POST: Add New Student
     app.post("/students", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (isStudentIdTooLong(req.body?.studentId)) {
           return res.status(400).send({
             message: STUDENT_ID_TOO_LONG_MESSAGE,
@@ -1013,6 +1145,7 @@ async function run() {
     // PATCH: Update Student
     app.patch("/students/:studentId", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (
           isStudentIdTooLong(req.params.studentId) ||
           isStudentIdTooLong(req.body?.studentId)
@@ -1080,6 +1213,7 @@ async function run() {
     // DELETE: Remove Student (তার Result মুছে যায় না)
     app.delete("/students/:studentId", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (isStudentIdTooLong(req.params.studentId)) {
           return res.status(400).send({
             message: STUDENT_ID_TOO_LONG_MESSAGE,
@@ -1950,6 +2084,7 @@ async function run() {
     // POST: Bulk Add Results
     app.post("/results/bulk", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (!Array.isArray(req.body)) {
           return res.status(400).send({
             message: "JSON array পাঠাতে হবে",
@@ -2184,6 +2319,7 @@ async function run() {
     // Body: { "ids": ["...", "..."] }
     app.delete("/results/bulk", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         const ids = req.body?.ids;
 
         if (!Array.isArray(ids)) {
@@ -2300,6 +2436,7 @@ async function run() {
     // POST: Add New Result
     app.post("/results", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         if (isStudentIdTooLong(req.body?.studentId)) {
           return res.status(400).send({
             message: STUDENT_ID_TOO_LONG_MESSAGE,
@@ -2444,6 +2581,7 @@ async function run() {
     // PATCH: Update Result
     app.patch("/results/:id", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         const { id } = req.params;
 
         if (!ObjectId.isValid(id)) {
@@ -2571,6 +2709,7 @@ async function run() {
     // DELETE: Remove Result
     app.delete("/results/:id", async (req, res) => {
       try {
+        if (!requireWriteAccess(req, res)) return;
         const { id } = req.params;
 
         if (!ObjectId.isValid(id)) {
@@ -2922,6 +3061,352 @@ async function run() {
         res.status(500).send({ message: error.message });
       }
     });
+
+    // ---------- Student PIN Routes ----------
+    // পিনের hash কখনো response-এ যায় না; plain পিন শুধু bulk
+    // তৈরির response-এ একবারই ফেরত যায় (ছাপিয়ে দেওয়ার জন্য)
+
+    // POST: একসাথে অনেক শিক্ষার্থীর জন্য আলাদা random পিন (admin)
+    // mode "missing": যাদের পিন এখনো নেই শুধু তাদের
+    // mode "reset": মিলে যাওয়া সবার জন্য নতুন পিন
+    app.post("/student-pin/bulk", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const mode = req.body?.mode;
+        if (mode !== "missing" && mode !== "reset") {
+          return res.status(400).send({
+            message:
+              'mode "missing" অথবা "reset" হতে হবে',
+          });
+        }
+        const query = { status: "active" };
+        if (req.body?.currentClass) {
+          query.currentClass = normalizeClassName(
+            req.body.currentClass
+          );
+        }
+        if (req.body?.currentSection) {
+          query.currentSection = String(
+            req.body.currentSection
+          ).trim();
+        }
+        let students = await studentInfoCollection
+          .find(query)
+          .sort({
+            currentClass: 1,
+            currentSection: 1,
+            currentRoll: 1,
+            studentId: 1,
+          })
+          .toArray();
+        if (mode === "missing") {
+          const existingPins = await studentPinsCollection
+            .find(
+              {
+                studentId: {
+                  $in: students.map((s) => s.studentId),
+                },
+              },
+              { projection: { studentId: 1 } }
+            )
+            .toArray();
+          const withPin = new Set(
+            existingPins.map((doc) => doc.studentId)
+          );
+          students = students.filter(
+            (student) => !withPin.has(student.studentId)
+          );
+        }
+        if (students.length > 600) {
+          return res.status(400).send({
+            message:
+              "একবারে সর্বোচ্চ ৬০০ শিক্ষার্থীর পিন তৈরি করা যাবে; শ্রেণি/শাখা দিয়ে ভাগ করে করুন",
+          });
+        }
+        const now = new Date();
+        const generated = students.map((student) => ({
+          studentId: student.studentId,
+          name: student.name,
+          currentClass: student.currentClass,
+          currentSection: student.currentSection,
+          currentRoll: student.currentRoll,
+          pin: String(crypto.randomInt(100000, 1000000)),
+        }));
+        if (generated.length > 0) {
+          await studentPinsCollection.bulkWrite(
+            generated.map((item) => ({
+              updateOne: {
+                filter: { studentId: item.studentId },
+                update: {
+                  $set: {
+                    studentId: item.studentId,
+                    pinHash: hashPin(item.pin),
+                    mustChange: true,
+                    attempts: 0,
+                    lockUntil: null,
+                    updatedAt: now,
+                    updatedBy: "admin-bulk",
+                  },
+                },
+                upsert: true,
+              },
+            }))
+          );
+        }
+        res.send({
+          success: true,
+          count: generated.length,
+          generated,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST: শিক্ষার্থীর পিন দিয়ে লগইন (public)
+    app.post("/student-pin/login", async (req, res) => {
+      try {
+        const studentId = normalizeStudentId(
+          req.body?.studentId
+        );
+        const pin = normalizePin(req.body?.pin);
+        if (!studentId) {
+          return res.status(400).send({
+            message: "সঠিক শিক্ষার্থী আইডি দিন",
+          });
+        }
+        if (!pin) {
+          return res
+            .status(400)
+            .send({ message: PIN_FORMAT_MESSAGE });
+        }
+        const doc = await studentPinsCollection.findOne({
+          studentId,
+        });
+        // পিন সেট না থাকলে কোনো doc তৈরি হয় না; বার্তা generic
+        if (!doc) {
+          return res.status(401).send({
+            message: "আইডি বা পিন সঠিক নয়",
+          });
+        }
+        if (isPinLocked(doc)) {
+          return res.status(429).send({
+            message:
+              "অনেকবার ভুল পিন দেওয়া হয়েছে। ১৫ মিনিট পর আবার চেষ্টা করুন",
+          });
+        }
+        if (!verifyPinHash(pin, doc.pinHash)) {
+          await registerFailedPinAttempt(
+            studentPinsCollection,
+            doc
+          );
+          return res.status(401).send({
+            message: "আইডি বা পিন সঠিক নয়",
+          });
+        }
+        await studentPinsCollection.updateOne(
+          { studentId },
+          {
+            $set: {
+              attempts: 0,
+              lockUntil: null,
+              updatedAt: new Date(),
+            },
+          }
+        );
+        res.send({
+          success: true,
+          studentId,
+          mustChange: !!doc.mustChange,
+          token: signStudentToken(studentId, doc.mustChange),
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST: শিক্ষার্থীর নিজের পিন বদলানো
+    // Frontend student cookie যাচাই করে admin key দিয়ে ডাকে
+    app.post("/student-pin/change", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const studentId = normalizeStudentId(
+          req.body?.studentId
+        );
+        const currentPin = normalizePin(req.body?.currentPin);
+        const newPin = normalizePin(req.body?.newPin);
+        if (!studentId) {
+          return res.status(400).send({
+            message: "সঠিক শিক্ষার্থী আইডি দিন",
+          });
+        }
+        if (!currentPin || !newPin) {
+          return res
+            .status(400)
+            .send({ message: PIN_FORMAT_MESSAGE });
+        }
+        if (newPin === currentPin) {
+          return res.status(400).send({
+            message:
+              "নতুন পিন আগের পিনের মতো হতে পারবে না",
+          });
+        }
+        const doc = await studentPinsCollection.findOne({
+          studentId,
+        });
+        if (!doc) {
+          return res.status(401).send({
+            message: "আইডি বা পিন সঠিক নয়",
+          });
+        }
+        if (isPinLocked(doc)) {
+          return res.status(429).send({
+            message:
+              "অনেকবার ভুল পিন দেওয়া হয়েছে। ১৫ মিনিট পর আবার চেষ্টা করুন",
+          });
+        }
+        if (!verifyPinHash(currentPin, doc.pinHash)) {
+          await registerFailedPinAttempt(
+            studentPinsCollection,
+            doc
+          );
+          return res.status(401).send({
+            message: "আইডি বা পিন সঠিক নয়",
+          });
+        }
+        await studentPinsCollection.updateOne(
+          { studentId },
+          {
+            $set: {
+              pinHash: hashPin(newPin),
+              mustChange: false,
+              attempts: 0,
+              lockUntil: null,
+              updatedAt: new Date(),
+              updatedBy: "student",
+            },
+          }
+        );
+        res.send({
+          success: true,
+          message: "পিন সফলভাবে বদলানো হয়েছে",
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // PUT: একজন শিক্ষার্থীর পিন সেট/রিসেট (admin)
+    app.put("/student-pin/:studentId", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const studentId = normalizeStudentId(
+          req.params.studentId
+        );
+        if (!studentId) {
+          return res.status(400).send({
+            message: "সঠিক শিক্ষার্থী আইডি দিন",
+          });
+        }
+        const pin = normalizePin(req.body?.pin);
+        if (!pin) {
+          return res
+            .status(400)
+            .send({ message: PIN_FORMAT_MESSAGE });
+        }
+        const student = await studentInfoCollection.findOne({
+          studentId,
+        });
+        if (!student) {
+          return res.status(404).send({
+            message: "এই আইডির কোনো শিক্ষার্থী পাওয়া যায়নি",
+          });
+        }
+        await studentPinsCollection.updateOne(
+          { studentId },
+          {
+            $set: {
+              studentId,
+              pinHash: hashPin(pin),
+              mustChange: true,
+              attempts: 0,
+              lockUntil: null,
+              updatedAt: new Date(),
+              updatedBy: "admin",
+            },
+          },
+          { upsert: true }
+        );
+        res.send({
+          success: true,
+          message: "শিক্ষার্থীর পিন সেট করা হয়েছে",
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // DELETE: শিক্ষার্থীর পিন মুছে ফেলা (admin)
+    app.delete(
+      "/student-pin/:studentId",
+      async (req, res) => {
+        try {
+          if (!requireWriteAccess(req, res)) return;
+          const studentId = normalizeStudentId(
+            req.params.studentId
+          );
+          if (!studentId) {
+            return res.status(400).send({
+              message: "সঠিক শিক্ষার্থী আইডি দিন",
+            });
+          }
+          const result =
+            await studentPinsCollection.deleteOne({
+              studentId,
+            });
+          res.send({
+            success: true,
+            deletedCount: result.deletedCount,
+            message:
+              result.deletedCount > 0
+                ? "শিক্ষার্থীর পিন মুছে ফেলা হয়েছে"
+                : "এই শিক্ষার্থীর কোনো পিন ছিল না",
+          });
+        } catch (error) {
+          res.status(500).send({ message: error.message });
+        }
+      }
+    );
+
+    // GET: পিন আছে কিনা ও অবস্থা (admin; hash ফেরত যায় না)
+    app.get(
+      "/student-pin/:studentId/status",
+      async (req, res) => {
+        try {
+          if (!requireWriteAccess(req, res)) return;
+          const studentId = normalizeStudentId(
+            req.params.studentId
+          );
+          if (!studentId) {
+            return res.status(400).send({
+              message: "সঠিক শিক্ষার্থী আইডি দিন",
+            });
+          }
+          const doc = await studentPinsCollection.findOne({
+            studentId,
+          });
+          res.send({
+            success: true,
+            studentId,
+            hasPin: !!doc,
+            mustChange: !!doc?.mustChange,
+            locked: isPinLocked(doc),
+          });
+        } catch (error) {
+          res.status(500).send({ message: error.message });
+        }
+      }
+    );
 
     // Test Route
     app.get("/", (req, res) => {
