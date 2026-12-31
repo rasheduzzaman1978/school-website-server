@@ -434,7 +434,23 @@ const STUDENT_INFO_PRIVATE_FIELDS = [
   "remarks",
   // জন্মতারিখ সংবেদনশীল — public GET-এ কখনো যাবে না
   "dateOfBirth",
+  // শিক্ষার্থীর ছবি ব্যক্তিগত — public GET-এ কখনো যাবে না
+  "photo",
 ];
+
+// শিক্ষার্থীর ছবি: base64 data URI (jpeg/png/webp), সর্বোচ্চ ~300KB
+// (frontend ছবি ছোট/compress করে পাঠায়)। খালি string = ছবি মোছা।
+const PHOTO_MAX_CHARS = 420000; // ~300KB binary-র base64 আকার
+const PHOTO_ERROR_MESSAGE =
+  "ছবি ঠিকমতো দেওয়া হয়নি — JPG/PNG/WEBP ছবি দিন, আকার ছোট হতে হবে";
+const photoFieldError = (value) => {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value !== "string") return PHOTO_ERROR_MESSAGE;
+  if (value.length > PHOTO_MAX_CHARS) return PHOTO_ERROR_MESSAGE;
+  return /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=\s]+$/.test(value)
+    ? ""
+    : PHOTO_ERROR_MESSAGE;
+};
 
 // জন্মতারিখ একরূপ করা: YYYY-MM-DD আকারে সংরক্ষণ।
 // DD-MM-YYYY / DD/MM/YYYY / বাংলা সংখ্যাও চলবে; ভুল হলে undefined
@@ -560,6 +576,11 @@ const extractStudentInfoFields = (source = {}) => {
   }
   if (source.currentClass !== undefined) {
     fields.currentClass = normalizeClassName(source.currentClass);
+  }
+  if (source.photo !== undefined && !photoFieldError(source.photo)) {
+    // খালি string হলে ছবি মুছে যাবে; bulk/Excel-এ photo না থাকলে
+    // আগের ছবি অপরিবর্তিত থাকে (Excel-এ ছবি থাকে না)
+    fields.photo = source.photo;
   }
   if (source.dateOfBirth !== undefined) {
     const dob = normalizeDateOfBirth(source.dateOfBirth);
@@ -1117,6 +1138,11 @@ async function run() {
             skipped.push({ studentId, name, reason: bulkMobileErr });
             continue;
           }
+          const bulkPhotoErr = photoFieldError(item.photo);
+          if (bulkPhotoErr) {
+            skipped.push({ studentId, name, reason: bulkPhotoErr });
+            continue;
+          }
           if (seenInBatch.has(studentId)) {
             skipped.push({
               studentId,
@@ -1672,6 +1698,10 @@ async function run() {
         if (createMobileErr) {
           return res.status(400).send({ message: createMobileErr });
         }
+        const createPhotoErr = photoFieldError(req.body.photo);
+        if (createPhotoErr) {
+          return res.status(400).send({ message: createPhotoErr });
+        }
 
         const [existingInfo, existingRegistry] =
           await Promise.all([
@@ -1796,6 +1826,10 @@ async function run() {
           mobileFieldError(req.body?.motherMobile);
         if (patchMobileErr) {
           return res.status(400).send({ message: patchMobileErr });
+        }
+        const patchPhotoErr = photoFieldError(req.body?.photo);
+        if (patchPhotoErr) {
+          return res.status(400).send({ message: patchPhotoErr });
         }
 
         const fields = extractStudentInfoFields(req.body || {});
