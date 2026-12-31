@@ -756,6 +756,7 @@ async function run() {
     const admissionApplicationsCollection =
       db.collection("admissionApplications");
     const schoolSettingsCollection = db.collection("school-settings");
+    const feedbackCollection = db.collection("feedback-messages");
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
@@ -2763,6 +2764,92 @@ async function run() {
           return res.status(404).send({ message: "আবেদনটি পাওয়া যায়নি" });
         }
         res.send({ message: "আবেদনটি মুছে ফেলা হয়েছে" });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+
+    // ---------- Feedback / পরামর্শ বার্তা ----------
+    // POST public (যে কেউ মতামত পাঠাতে পারেন); GET/DELETE শুধু admin.
+    // মোবাইল নম্বর private — কোনো public GET নেই।
+    const feedbackRateLimit = new Map();
+    app.post("/feedback", async (req, res) => {
+      try {
+        const ip = req.ip || req.socket?.remoteAddress || "unknown";
+        const now = Date.now();
+        const recent = (feedbackRateLimit.get(ip) || []).filter(
+          (t) => now - t < 60 * 60 * 1000
+        );
+        if (recent.length >= 30) {
+          return res.status(429).send({
+            message: "অনেক বেশি বার্তা পাঠানো হয়েছে। কিছুক্ষণ পরে আবার চেষ্টা করুন।",
+          });
+        }
+        const body = req.body || {};
+        const clean = (v, max) =>
+          v === undefined || v === null ? "" : String(v).trim().slice(0, max);
+        const doc = {
+          name: clean(body.name, 120),
+          mobile: normalizeMobileNumber(clean(body.mobile, 30)),
+          subject: clean(body.subject, 200),
+          message: clean(body.message, 3000),
+          createdAt: new Date(),
+        };
+        if (!doc.name) {
+          return res.status(400).send({ message: "আপনার নাম দেওয়া আবশ্যক" });
+        }
+        if (!doc.message) {
+          return res.status(400).send({ message: "বার্তা লেখা আবশ্যক" });
+        }
+        const fbMobileErr = mobileFieldError(doc.mobile);
+        if (fbMobileErr) {
+          return res.status(400).send({ message: fbMobileErr });
+        }
+        const result = await feedbackCollection.insertOne(doc);
+        recent.push(now);
+        feedbackRateLimit.set(ip, recent);
+        res.status(201).send({
+          message: "আপনার বার্তা সফলভাবে পাঠানো হয়েছে। ধন্যবাদ!",
+          insertedId: result.insertedId,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.get("/feedback", async (req, res) => {
+      try {
+        if (!isAdminRequest(req)) {
+          return res.status(401).send({
+            message: "অনুমতি নেই: সঠিক admin key দরকার",
+          });
+        }
+        const messages = await feedbackCollection
+          .find({})
+          .sort({ createdAt: -1 })
+          .limit(1000)
+          .toArray();
+        res.send(messages);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    app.delete("/feedback/:id", async (req, res) => {
+      try {
+        if (!isAdminRequest(req)) {
+          return res.status(401).send({
+            message: "অনুমতি নেই: সঠিক admin key দরকার",
+          });
+        }
+        const result = await feedbackCollection.deleteOne({
+          _id: new ObjectId(req.params.id),
+        });
+        if (!result.deletedCount) {
+          return res.status(404).send({ message: "বার্তাটি পাওয়া যায়নি" });
+        }
+        res.send({ message: "বার্তাটি মুছে ফেলা হয়েছে" });
       } catch (error) {
         res.status(500).send({ message: error.message });
       }
