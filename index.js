@@ -524,7 +524,26 @@ const normalizeClassName = (value) => {
 const classIndexOf = (value) =>
   CLASS_NAMES.indexOf(normalizeClassName(value));
 
-const STUDENT_INFO_STATUSES = ["active", "graduated", "left"];
+const STUDENT_INFO_STATUSES = ["active", "promoted", "repeat", "completed", "left"];
+// বর্তমানে অধ্যয়নরত ধরা হয় (সংখ্যা/হাজিরা/প্রমোশনে আসবে)
+const CURRENT_STUDENT_STATUSES = ["active", "promoted", "repeat"];
+const STUDENT_STATUS_ALIASES = {
+  active: "active", "অধ্যয়নরত": "active",
+  promoted: "promoted", "শ্রেণি প্রোমোশন": "promoted", "প্রমোশন": "promoted",
+  repeat: "repeat", repeater: "repeat", "পুনরাবৃত্তি": "repeat",
+  completed: "completed", graduated: "completed",
+  "পঞ্চম শ্রেণি সমাপ্ত": "completed", "উত্তীর্ণ": "completed",
+  left: "left", "অন্যত্র চলে গেছে": "left", "চলে গেছে": "left",
+  "বিদ্যালয় ত্যাগ": "left",
+};
+const normalizeStudentStatus = (value) =>
+  value === undefined || value === null || value === ""
+    ? value
+    : STUDENT_STATUS_ALIASES[String(value).trim()];
+const isCurrentStudentStatus = (value) =>
+  !value || CURRENT_STUDENT_STATUSES.includes(normalizeStudentStatus(value));
+const STUDENT_STATUS_ERROR =
+  "অবস্থা হতে হবে অধ্যয়নরত, শ্রেণি প্রোমোশন, পুনরাবৃত্তি, পঞ্চম শ্রেণি সমাপ্ত অথবা অন্যত্র চলে গেছে";
 
 // এই field গুলো public GET-এ কখনো যাবে না
 const STUDENT_INFO_PRIVATE_FIELDS = [
@@ -930,13 +949,13 @@ const extractStudentInfoFields = (source = {}) => {
     fields.academicYear = normalizeYear(source.academicYear);
   }
   if (source.status !== undefined) {
-    fields.status = source.status;
+    fields.status = normalizeStudentStatus(source.status);
   }
   return fields;
 };
 
 const isValidStatus = (status) =>
-  status === undefined || STUDENT_INFO_STATUSES.includes(status);
+  status === undefined || normalizeStudentStatus(status) !== undefined;
 
 // student-info থেকে students registry sync করা
 // (registry-তে না থাকলে তৈরি হয়, থাকলে নামসহ মূল তথ্য হালনাগাদ হয়)
@@ -1483,7 +1502,7 @@ async function run() {
               studentId,
               name,
               reason:
-                "status হতে হবে active, graduated অথবা left",
+                STUDENT_STATUS_ERROR,
             });
             continue;
           }
@@ -1609,7 +1628,7 @@ async function run() {
 
     // GET: Promotion Preview
     // ?toYear=2027 (চাইলে &fromYear=2026) — active শিক্ষার্থীদের
-    // প্রস্তাবিত নতুন শ্রেণি; পঞ্চম শ্রেণি -> graduated
+    // প্রস্তাবিত নতুন শ্রেণি; পঞ্চম শ্রেণি -> পঞ্চম শ্রেণি সমাপ্ত
     app.get(
       "/student-info/promote/preview",
       async (req, res) => {
@@ -1626,7 +1645,7 @@ async function run() {
               : undefined;
 
           const activeStudents = await studentInfoCollection
-            .find({ status: "active" })
+            .find({ status: { $in: [...CURRENT_STUDENT_STATUSES, null] } })
             .sort({ studentId: 1 })
             .toArray();
 
@@ -1665,13 +1684,13 @@ async function run() {
               return {
                 ...base,
                 currentClass: student.currentClass,
-                status: "graduated",
+                status: "completed",
               };
             }
             return {
               ...base,
               currentClass: CLASS_NAMES[index + 1],
-              status: "active",
+              status: "promoted",
             };
           });
 
@@ -1680,7 +1699,7 @@ async function run() {
             fromYear: fromYear ?? null,
             count: changes.length,
             graduatedCount: changes.filter(
-              (change) => change.status === "graduated"
+              (change) => change.status === "completed"
             ).length,
             changes,
           });
@@ -1757,7 +1776,7 @@ async function run() {
           if (!isValidStatus(change.status)) {
             return res.status(400).send({
               message:
-                "status হতে হবে active, graduated অথবা left",
+                STUDENT_STATUS_ERROR,
               studentId,
             });
           }
@@ -1778,8 +1797,18 @@ async function run() {
               change.currentRoll
             );
           }
-          if (change.status !== undefined) {
-            fields.status = change.status;
+          {
+            const requested = normalizeStudentStatus(change.status);
+            if (requested === "completed" || requested === "left") {
+              fields.status = requested;
+            } else {
+              const oldIdx = classIndexOf(existing.currentClass);
+              const newIdx = classIndexOf(fields.currentClass ?? existing.currentClass);
+              fields.status =
+                oldIdx >= 0 && newIdx > oldIdx ? "promoted"
+                : oldIdx >= 0 && newIdx === oldIdx ? "repeat"
+                : requested || "active";
+            }
           }
           prepared.push({ studentId, existing, fields });
         }
@@ -1801,7 +1830,7 @@ async function run() {
 
         const rollGroups = new Map();
         for (const doc of finalById.values()) {
-          if (doc.status !== "active") continue;
+          if (!isCurrentStudentStatus(doc.status)) continue;
           // শুধু নতুন শিক্ষাবর্ষের শিক্ষার্থীদের মধ্যে রোল মিল যাচাই;
           // আগের বছরের (এখনো প্রমোশন হয়নি) শিক্ষার্থী বাধা হবে না,
           // যাতে শ্রেণি/শাখাভিত্তিক আলাদা প্রমোশন দেওয়া যায়
@@ -1901,11 +1930,10 @@ async function run() {
           message: "প্রমোশন সম্পন্ন হয়েছে",
           promotedCount: toApply.filter(
             (item) =>
-              (item.fields.status ?? item.existing.status) ===
-              "active"
+              isCurrentStudentStatus(item.fields.status ?? item.existing.status)
           ).length,
           graduatedCount: toApply.filter(
-            (item) => item.fields.status === "graduated"
+            (item) => item.fields.status === "completed"
           ).length,
           changedCount: toApply.length,
           skippedCount: skippedAlready.length,
@@ -2003,7 +2031,11 @@ async function run() {
           query.currentSection = normalizeSection(sectionFilter);
         }
         if (req.query.status !== undefined) {
-          query.status = req.query.status;
+          const normalized = normalizeStudentStatus(req.query.status);
+          query.status =
+            normalized === "completed"
+              ? { $in: ["completed", "graduated"] }
+              : normalized ?? req.query.status;
         }
         const yearFilter =
           req.query.year ?? req.query.academicYear;
@@ -2133,7 +2165,7 @@ async function run() {
         }
         if (!isValidStatus(req.body.status)) {
           return res.status(400).send({
-            message: "status হতে হবে active, graduated অথবা left",
+            message: STUDENT_STATUS_ERROR,
           });
         }
         const createMobileErr =
@@ -2275,7 +2307,7 @@ async function run() {
         }
         if (!isValidStatus(req.body?.status)) {
           return res.status(400).send({
-            message: "status হতে হবে active, graduated অথবা left",
+            message: STUDENT_STATUS_ERROR,
           });
         }
         const patchMobileErr =
