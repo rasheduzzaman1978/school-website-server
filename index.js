@@ -898,6 +898,152 @@ const sanitizeStudentInfo = (doc, req) => {
   return publicDoc;
 };
 
+
+// ---------- শিক্ষাবর্ষভিত্তিক ইতিহাস ----------
+// প্রতি শিক্ষাবর্ষে শিক্ষার্থী কোন শ্রেণি/শাখা/রোলে ছিল তা আলাদা
+// collection-এ থাকে, যাতে প্রমোশনের পরও আগের বছরের তালিকা দেখা যায়।
+const ALL_CLASS_NAMES = ["প্রাক-প্রাথমিক ৪+", "প্রাক-প্রাথমিক ৫+", ...CLASS_NAMES];
+const allClassIndexOf = (value) =>
+  ALL_CLASS_NAMES.indexOf(normalizeClassName(value));
+
+const yearHistoryEntry = (doc, options = {}) => {
+  const year = normalizeYear(options.academicYear ?? doc?.academicYear);
+  const studentId = normalizeStudentId(doc?.studentId);
+  if (!studentId || typeof year !== "number") return null;
+  return {
+    studentId,
+    academicYear: year,
+    currentClass: normalizeClassName(options.currentClass ?? doc.currentClass) ?? null,
+    currentSection: normalizeSection(options.currentSection ?? doc.currentSection) ?? null,
+    currentRoll: coerceNumber(options.currentRoll ?? doc.currentRoll) ?? null,
+    status: normalizeStudentStatus(options.status ?? doc.status) || "active",
+    reconstructed: options.reconstructed === true,
+    source: options.source || "current",
+    sourcePriority: options.sourcePriority ?? (options.reconstructed ? 1 : 3),
+  };
+};
+
+const saveYearHistoryEntries = async (collection, entries) => {
+  let valid = entries.filter(Boolean);
+  if (!collection || valid.length === 0) return;
+  // কম অগ্রাধিকারের পুনর্গঠন আসল snapshot মুছে ফেলবে না
+  const existing = await collection
+    .find({ $or: valid.map((e) => ({ studentId: e.studentId, academicYear: e.academicYear })) })
+    .toArray()
+    .catch(() => []);
+  const existingByKey = new Map(existing.map((e) => [`${e.studentId}|${e.academicYear}`, e]));
+  valid = valid.filter((e) => {
+    const prev = existingByKey.get(`${e.studentId}|${e.academicYear}`);
+    return !prev || e.sourcePriority >= (prev.sourcePriority ?? 3);
+  });
+  if (valid.length === 0) return;
+  const now = new Date();
+  await collection.bulkWrite(
+    valid.map((entry) => ({
+      updateOne: {
+        filter: { studentId: entry.studentId, academicYear: entry.academicYear },
+        update: {
+          $set: { ...entry, updatedAt: now },
+          $setOnInsert: { createdAt: now },
+        },
+        upsert: true,
+      },
+    })),
+    { ordered: false }
+  ).catch((e) => console.error("Year history save failed:", e.message));
+};
+
+// আগের বছরের তালিকা পুনর্গঠন: প্রমোশন snapshot (আসল) > ফলাফল > বিপরীত প্রমোশন
+const backfillYearHistory = async (year, collections) => {
+  const { studentInfoCollection, studentYearHistoryCollection, promotionLogsCollection, resultsCollection } = collections;
+  const [students, existingEntries, logs, yearResults] = await Promise.all([
+    studentInfoCollection.find().toArray(),
+    studentYearHistoryCollection.find({ academicYear: year }).toArray(),
+    promotionLogsCollection.find({}).sort({ createdAt: 1 }).toArray(),
+    resultsCollection.find({ academicYear: { $in: [year, String(year)] } }).toArray(),
+  ]);
+  const byId = new Map(students.map((d) => [d.studentId, d]));
+  const existingById = new Map(existingEntries.map((d) => [d.studentId, d]));
+  const candidates = new Map();
+  const addCandidate = (entry) => {
+    if (!entry || !byId.has(entry.studentId)) return;
+    const prev = candidates.get(entry.studentId);
+    if (!prev || entry.sourcePriority >= prev.sourcePriority) candidates.set(entry.studentId, entry);
+  };
+  // বিপরীত প্রমোশন (সবচেয়ে কম অগ্রাধিকার): পরের বছর থেকে আগের শ্রেণি
+  for (const doc of students) {
+    const docYear = normalizeYear(doc.academicYear);
+    const admissionYear = normalizeYear(doc.admissionYear) ?? parseAdmissionYear(doc.studentId);
+    if (typeof docYear !== "number" || docYear <= year) continue;
+    if (typeof admissionYear === "number" && admissionYear > year) continue;
+    let idx = allClassIndexOf(doc.currentClass);
+    if (idx < 0) continue;
+    // পঞ্চম শ্রেণি সমাপ্ত হলে ওই বছরেই পঞ্চম শ্রেণিতে ছিল
+    if (!(normalizeStudentStatus(doc.status) === "completed" && docYear === year + 1)) {
+      idx -= docYear - year;
+    }
+    if (idx < 0) continue;
+    const cls = ALL_CLASS_NAMES[idx];
+    addCandidate(yearHistoryEntry(doc, {
+      academicYear: year,
+      currentClass: cls,
+      currentSection: cls.startsWith("প্রাক-প্রাথমিক") ? "প্রযোজ্য নয়" : doc.currentSection,
+      status: "active",
+      reconstructed: true,
+      source: "reverse-promotion",
+      sourcePriority: 1,
+    }));
+  }
+  // ফলাফল থেকে (শ্রেণি/শাখা/রোল)
+  const resultById = new Map();
+  for (const r of yearResults) {
+    const id = normalizeStudentId(r.studentId);
+    if (!id) continue;
+    const prev = resultById.get(id);
+    const score = (/চূড়ান্ত|বার্ষিক/.test(String(r.examName || "")) ? 2 : 0) + (r.roll != null ? 1 : 0);
+    if (!prev || score >= prev.score) resultById.set(id, { doc: r, score });
+  }
+  for (const [id, { doc: r }] of resultById) {
+    const base = byId.get(id);
+    if (!base) continue;
+    addCandidate(yearHistoryEntry(base, {
+      academicYear: year,
+      currentClass: r.className,
+      currentSection: r.section,
+      currentRoll: r.roll,
+      status: "active",
+      reconstructed: true,
+      source: "results",
+      sourcePriority: 2,
+    }));
+  }
+  // প্রমোশন snapshot (আসল অবস্থা)
+  for (const log of logs) {
+    for (const snap of log.snapshot || []) {
+      const snapYear = normalizeYear(snap.academicYear) ?? normalizeYear(log.fromYear);
+      if (snapYear !== year) continue;
+      addCandidate(yearHistoryEntry(snap, {
+        academicYear: year,
+        reconstructed: false,
+        source: "promotion-snapshot",
+        sourcePriority: 3,
+      }));
+    }
+  }
+  // বর্তমান রেকর্ড ওই বছরেই থাকলে সেটাই আসল
+  for (const doc of students) {
+    if (normalizeYear(doc.academicYear) === year) {
+      addCandidate(yearHistoryEntry(doc, { source: "current", sourcePriority: 3 }));
+    }
+  }
+  const toSave = [...candidates.values()].filter((entry) => {
+    const existing = existingById.get(entry.studentId);
+    return !existing || entry.sourcePriority >= (existing.sourcePriority ?? 3);
+  });
+  await saveYearHistoryEntries(studentYearHistoryCollection, toSave);
+  return { students, byId };
+};
+
 // Body থেকে student-info field বের করা (create/patch/bulk সবার জন্য)
 // বাংলা সংখ্যার roll/year সংখ্যায় রূপান্তর হয়
 const extractStudentInfoFields = (source = {}) => {
@@ -1024,7 +1170,8 @@ const minimalStudentInfoDoc = (resultDoc) => {
 
 const ensureMinimalStudentInfo = async (
   studentInfoCollection,
-  resultDocs
+  resultDocs,
+  studentYearHistoryCollection = null
 ) => {
   const operations = resultDocs
     .filter((doc) => doc.studentId && doc.name)
@@ -1040,6 +1187,18 @@ const ensureMinimalStudentInfo = async (
       ordered: false,
     });
   }
+  if (studentYearHistoryCollection) {
+    await saveYearHistoryEntries(
+      studentYearHistoryCollection,
+      resultDocs.map((doc) =>
+        yearHistoryEntry(minimalStudentInfoDoc(doc), {
+          reconstructed: true,
+          source: "results",
+          sourcePriority: 2,
+        })
+      )
+    );
+  }
 };
 
 const BULK_LIMIT = 3000;
@@ -1054,6 +1213,11 @@ async function run() {
     const studentInfoCollection = db.collection("student-info");
     const promotionLogsCollection =
       db.collection("promotion-logs");
+    const studentYearHistoryCollection =
+      db.collection("student-year-history");
+    await studentYearHistoryCollection
+      .createIndex({ studentId: 1, academicYear: 1 }, { unique: true })
+      .catch(() => {});
     const admissionApplicationsCollection =
       db.collection("admissionApplications");
     const schoolSettingsCollection = db.collection("school-settings");
@@ -1600,6 +1764,11 @@ async function run() {
           updatedCount = result.modifiedCount;
         }
 
+        await saveYearHistoryEntries(studentYearHistoryCollection, [
+          ...toInsert.map((doc) => yearHistoryEntry(doc, { source: "bulk-import" })),
+          ...toUpdate.map((item) => yearHistoryEntry(item.merged, { source: "bulk-import" })),
+        ]);
+
         // Registry sync (নতুন + হালনাগাদ সবার জন্য)
         for (const doc of toInsert) {
           await syncRegistryFromInfo(studentsCollection, doc);
@@ -1926,6 +2095,18 @@ async function run() {
           { ordered: false }
         );
 
+        await saveYearHistoryEntries(studentYearHistoryCollection, [
+          ...toApply.map((item) =>
+            yearHistoryEntry(item.existing, {
+              academicYear: normalizeYear(item.existing.academicYear) ?? fromYear,
+              source: "promotion-snapshot",
+            })
+          ),
+          ...toApply.map((item) =>
+            yearHistoryEntry({ ...item.existing, ...item.fields }, { source: "promotion" })
+          ),
+        ]);
+
         res.send({
           message: "প্রমোশন সম্পন্ন হয়েছে",
           promotedCount: toApply.filter(
@@ -1997,6 +2178,24 @@ async function run() {
           }
         }
 
+        await saveYearHistoryEntries(
+          studentYearHistoryCollection,
+          (log.snapshot || []).map((doc) =>
+            yearHistoryEntry(doc, { source: "promotion-undo" })
+          )
+        );
+        if (typeof normalizeYear(log.toYear) === "number") {
+          await studentYearHistoryCollection.deleteMany({
+            academicYear: normalizeYear(log.toYear),
+            studentId: {
+              $in: (log.snapshot || [])
+                .map((doc) => normalizeStudentId(doc.studentId))
+                .filter(Boolean),
+            },
+            source: "promotion",
+          }).catch(() => {});
+        }
+
         await promotionLogsCollection.updateOne(
           { _id: log._id },
           { $set: { undone: true, undoneAt: new Date() } }
@@ -2008,6 +2207,61 @@ async function run() {
           missingCount,
           toYear: log.toYear,
           logId: log._id,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+
+    // GET: শিক্ষাবর্ষভিত্তিক তালিকা ?year=2026
+    // ওই বছরের শ্রেণি/শাখা/রোল/অবস্থা; private field শুধু admin key-তে
+    app.get("/student-info/year-history", async (req, res) => {
+      try {
+        const year = normalizeYear(req.query.year ?? req.query.academicYear);
+        if (typeof year !== "number") {
+          return res.status(400).send({ message: "year দরকার (যেমন ?year=2026)" });
+        }
+        const { byId } = await backfillYearHistory(year, {
+          studentInfoCollection,
+          studentYearHistoryCollection,
+          promotionLogsCollection,
+          resultsCollection,
+        });
+        const entries = await studentYearHistoryCollection
+          .find({ academicYear: year })
+          .toArray();
+        const students = entries
+          .filter((entry) => byId.has(entry.studentId))
+          .map((entry) => {
+            const base = sanitizeStudentInfo(byId.get(entry.studentId), req);
+            return {
+              ...base,
+              currentClass: entry.currentClass,
+              currentSection: entry.currentSection,
+              currentRoll: entry.currentRoll,
+              status: entry.status,
+              academicYear: year,
+              historyReconstructed: entry.reconstructed === true,
+              historySource: entry.source || null,
+            };
+          });
+        students.sort((a, b) => {
+          const classDiff = allClassIndexOf(a.currentClass) - allClassIndexOf(b.currentClass);
+          if (classDiff !== 0) return classDiff;
+          const sectionDiff = String(a.currentSection || "").localeCompare(String(b.currentSection || ""));
+          if (sectionDiff !== 0) return sectionDiff;
+          const rollDiff = (Number(a.currentRoll) || 0) - (Number(b.currentRoll) || 0);
+          if (rollDiff !== 0) return rollDiff;
+          return String(a.studentId).localeCompare(String(b.studentId));
+        });
+        res.send({
+          success: true,
+          year,
+          count: students.length,
+          currentCount: students.filter((s) => isCurrentStudentStatus(s.status)).length,
+          reconstructedCount: students.filter((s) => s.historyReconstructed).length,
+          students,
         });
       } catch (error) {
         res.status(500).send({ message: error.message });
@@ -2212,6 +2466,10 @@ async function run() {
           const updated = await studentInfoCollection.findOne({
             studentId,
           });
+          await saveYearHistoryEntries(studentYearHistoryCollection, [
+            yearHistoryEntry(existingInfo, { source: "edit-before" }),
+            yearHistoryEntry(updated, { source: "edit" }),
+          ]);
           await syncRegistryFromInfo(studentsCollection, updated);
           await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
           return res.status(200).send({
@@ -2269,6 +2527,9 @@ async function run() {
           }
         }
 
+        await saveYearHistoryEntries(studentYearHistoryCollection, [
+          yearHistoryEntry(doc, { source: "new-student" }),
+        ]);
         await syncRegistryFromInfo(studentsCollection, doc);
         await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name });
 
@@ -2360,6 +2621,10 @@ async function run() {
         const updated = await studentInfoCollection.findOne({
           studentId,
         });
+        await saveYearHistoryEntries(studentYearHistoryCollection, [
+          yearHistoryEntry(existing, { source: "edit-before" }),
+          yearHistoryEntry(updated, { source: "edit" }),
+        ]);
         await syncRegistryFromInfo(studentsCollection, updated);
         if (Object.keys(fields).length > 0) await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
 
@@ -2624,7 +2889,8 @@ async function run() {
         // যাদের student-info নেই, তাদের minimal record তৈরি
         await ensureMinimalStudentInfo(
           studentInfoCollection,
-          toInsert
+          toInsert,
+          studentYearHistoryCollection
         );
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "bulk-import", studentId: null, name: null, detail: `Excel আমদানি: ${insertedCount}টি ফলাফল` });
@@ -2920,7 +3186,7 @@ async function run() {
         // student-info না থাকলে minimal record তৈরি
         await ensureMinimalStudentInfo(studentInfoCollection, [
           newResult,
-        ]);
+        ], studentYearHistoryCollection);
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "create", studentId: newResult.studentId || null, name: newResult.name || null, detail: `${newResult.examName || ""} ${newResult.academicYear || ""}`.trim() });
         res.status(201).send({
@@ -3321,6 +3587,9 @@ async function run() {
             };
             try {
               await studentInfoCollection.insertOne(doc);
+              await saveYearHistoryEntries(studentYearHistoryCollection, [
+                yearHistoryEntry(doc, { source: "admission-approval" }),
+              ]);
               await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name, detail: "ভর্তি আবেদন অনুমোদন" });
               await syncRegistryFromInfo(studentsCollection, doc);
               studentId = next.studentId;
