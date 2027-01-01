@@ -2328,6 +2328,28 @@ async function run() {
           });
         }
 
+        // সম্পাদনা দিয়ে শিক্ষাবর্ষ এগিয়ে প্রমোশনের মতো পরিবর্তন হলেও
+        // আগের অবস্থার snapshot রেখে দাও, যাতে প্রমোশন পেজ থেকে
+        // "সর্বশেষ প্রমোশন বাতিল" দিয়ে ফিরিয়ে আনা যায়।
+        const oldYear = normalizeYear(existing.academicYear);
+        const newYear = normalizeYear(fields.academicYear);
+        const promotionLikeEdit =
+          typeof newYear === "number" &&
+          typeof oldYear === "number" &&
+          newYear > oldYear;
+        if (promotionLikeEdit) {
+          await promotionLogsCollection.insertOne({
+            createdAt: new Date(),
+            fromYear: oldYear,
+            toYear: newYear,
+            changeCount: 1,
+            mode: "single",
+            scope: existing.name || studentId,
+            snapshot: [existing],
+            undone: false,
+          });
+        }
+
         if (Object.keys(fields).length > 0) {
           await studentInfoCollection.updateOne(
             { studentId },
