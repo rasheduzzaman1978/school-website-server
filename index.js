@@ -679,6 +679,29 @@ const requireWriteAccess = (req, res) => {
   return true;
 };
 
+// ---------- অডিট: কে, কখন হালনাগাদ করেছেন ----------
+// পরিচয় শুধু frontend সার্ভার (সেশন যাচাই করে) x-actor-* হেডারে পাঠায় এবং
+// admin key মিললেই বিশ্বাস করা হয়; ব্রাউজার সরাসরি নাম বসাতে পারবে না।
+const actorFromRequest = (req) => {
+  if (!isAdminRequest(req)) return null;
+  const decode = (v) => { try { return decodeURIComponent(String(v || "")).trim().slice(0,120); } catch { return ""; } };
+  const name = decode(req.get("x-actor-name"));
+  if (!name) return null;
+  return { name, role: decode(req.get("x-actor-role")) || null, id: decode(req.get("x-actor-id")) || null };
+};
+const auditFields = (req) => {
+  const actor = actorFromRequest(req);
+  return actor ? { lastUpdatedBy: actor, lastUpdatedAt: new Date() } : {};
+};
+const logAudit = async (collection, req, entry) => {
+  try {
+    const actor = actorFromRequest(req);
+    if (!actor || !collection) return;
+    await collection.insertOne({ ...entry, actor, at: new Date() });
+  } catch (e) { console.error("Audit log failed:", e.message); }
+};
+const stripAudit = (doc) => { if (!doc) return doc; const { lastUpdatedBy, lastUpdatedAt, ...rest } = doc; return rest; };
+
 // ---------- Student PIN (শিক্ষার্থী লগইন পিন) ----------
 // পিন ৬ ডিজিটের সংখ্যা; বাংলা সংখ্যা দিলেও ইংরেজিতে রূপান্তর হয়
 const PIN_FORMAT_MESSAGE = "পিন ৬ ডিজিটের সংখ্যা হতে হবে";
@@ -1018,6 +1041,8 @@ async function run() {
     const feedbackCollection = db.collection("feedback-messages");
     const studentPinsCollection = db.collection("studentPins");
     const appSettingsCollection = db.collection("app-settings");
+    const auditLogsCollection = db.collection("audit-logs");
+    await auditLogsCollection.createIndex({ at: -1 }).catch(() => {});
     const getResultPublishEntries = async () => {
       try {
         const doc = await appSettingsCollection.findOne({ _id: "result-publish" });
@@ -1138,7 +1163,7 @@ async function run() {
           }
 
           const doc = buildStudentDoc(item);
-          toInsert.push(doc);
+          toInsert.push({ ...doc, ...auditFields(req) });
           knownById.set(studentId, doc);
         }
 
@@ -1509,7 +1534,7 @@ async function run() {
           if (existingInfo) {
             toUpdate.push({
               studentId,
-              fields: { ...fields, updatedAt: new Date() },
+              fields: { ...fields, updatedAt: new Date(), ...auditFields(req) },
               merged: { ...existingInfo, ...fields },
             });
           } else {
@@ -1520,6 +1545,7 @@ async function run() {
               ...fields,
               createdAt: now,
               updatedAt: now,
+              ...auditFields(req),
             };
             if (doc.admissionYear === undefined) {
               const admissionYear =
@@ -1566,6 +1592,7 @@ async function run() {
           );
         }
 
+        await logAudit(auditLogsCollection, req, { type: "student-info", action: "bulk-import", studentId: null, name: null, detail: `Excel আমদানি: নতুন ${insertedCount}, হালনাগাদ ${updatedCount}` });
         res
           .status(insertedCount > 0 ? 201 : 200)
           .send({
@@ -2148,12 +2175,13 @@ async function run() {
         if (existingInfo) {
           await studentInfoCollection.updateOne(
             { studentId },
-            { $set: { ...fields, updatedAt: now } }
+            { $set: { ...fields, updatedAt: now, ...auditFields(req) } }
           );
           const updated = await studentInfoCollection.findOne({
             studentId,
           });
           await syncRegistryFromInfo(studentsCollection, updated);
+          await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
           return res.status(200).send({
             message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
             student: sanitizeStudentInfo(updated, req),
@@ -2166,6 +2194,7 @@ async function run() {
           ...fields,
           createdAt: now,
           updatedAt: now,
+          ...auditFields(req),
         };
         if (doc.admissionYear === undefined) {
           const admissionYear = parseAdmissionYear(studentId);
@@ -2209,6 +2238,7 @@ async function run() {
         }
 
         await syncRegistryFromInfo(studentsCollection, doc);
+        await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name });
 
         res.status(201).send({
           message: "শিক্ষার্থীর তথ্য যোগ করা হয়েছে",
@@ -2269,7 +2299,7 @@ async function run() {
         if (Object.keys(fields).length > 0) {
           await studentInfoCollection.updateOne(
             { studentId },
-            { $set: { ...fields, updatedAt: new Date() } }
+            { $set: { ...fields, updatedAt: new Date(), ...auditFields(req) } }
           );
         }
 
@@ -2277,6 +2307,7 @@ async function run() {
           studentId,
         });
         await syncRegistryFromInfo(studentsCollection, updated);
+        if (Object.keys(fields).length > 0) await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
 
         res.send({
           message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
@@ -2301,6 +2332,7 @@ async function run() {
         const studentId = normalizeStudentId(
           req.params.studentId
         );
+        const existingDoc = await studentInfoCollection.findOne({ studentId });
         const result = await studentInfoCollection.deleteOne({
           studentId,
         });
@@ -2309,6 +2341,7 @@ async function run() {
             message: "শিক্ষার্থীর তথ্য পাওয়া যায়নি",
           });
         }
+        await logAudit(auditLogsCollection, req, { type: "student-info", action: "delete", studentId, name: existingDoc?.name || null });
         res.send({
           message: "শিক্ষার্থীর তথ্য মুছে ফেলা হয়েছে",
           deletedCount: result.deletedCount,
@@ -2540,6 +2573,7 @@ async function run() {
           toInsert
         );
 
+        await logAudit(auditLogsCollection, req, { type: "result", action: "bulk-import", studentId: null, name: null, detail: `Excel আমদানি: ${insertedCount}টি ফলাফল` });
         res.status(insertedCount > 0 ? 201 : 200).send({
           message: "Bulk result import সম্পন্ন হয়েছে",
           insertedCount,
@@ -2616,6 +2650,7 @@ async function run() {
           await updatePositions(resultsCollection, groupDoc);
         }
 
+        await logAudit(auditLogsCollection, req, { type: "result", action: "bulk-delete", studentId: null, name: null, detail: `${deletedCount}টি ফলাফল মুছে ফেলা হয়েছে` });
         res.send({
           message: "ফলাফল মুছে ফেলা হয়েছে",
           deletedCount,
@@ -2638,7 +2673,7 @@ async function run() {
           getResultPublishEntries(),
         ]);
         const annotated = results.map((r) => ({
-          ...r,
+          ...(isAdminRequest(req) ? r : stripAudit(r)),
           published: isResultPublished(r.academicYear, r.examName, entries),
         }));
         res.send(
@@ -2691,7 +2726,7 @@ async function run() {
           });
         }
 
-        res.send({ ...result, published });
+        res.send({ ...(isAdminRequest(req) ? result : stripAudit(result)), published });
       } catch (error) {
         res.status(500).send({
           message: error.message,
@@ -2712,7 +2747,7 @@ async function run() {
         if (marksError) {
           return res.status(400).send({ message: marksError });
         }
-        const newResult = buildResultDoc(req.body || {});
+        const newResult = { ...buildResultDoc(req.body || {}), ...auditFields(req) };
 
         // ID দেওয়া থাকলে তা বৈধ হতে হবে (shorthand চলবে)
         if (
@@ -2833,6 +2868,7 @@ async function run() {
           newResult,
         ]);
 
+        await logAudit(auditLogsCollection, req, { type: "result", action: "create", studentId: newResult.studentId || null, name: newResult.name || null, detail: `${newResult.examName || ""} ${newResult.academicYear || ""}`.trim() });
         res.status(201).send({
           message: "Result added successfully",
           result: updatedResult,
@@ -2899,6 +2935,8 @@ async function run() {
           total: ignoredTotal,
           position: ignoredPosition,
           _id,
+          lastUpdatedBy: ignoredActor,
+          lastUpdatedAt: ignoredActorAt,
           ...otherFields
         } = req.body;
 
@@ -2935,6 +2973,7 @@ async function run() {
               ...otherFields,
               subjects: updatedSubjects,
               total: total,
+              ...auditFields(req),
             },
           }
         );
@@ -2955,6 +2994,7 @@ async function run() {
           query
         );
 
+        await logAudit(auditLogsCollection, req, { type: "result", action: "update", studentId: finalResult.studentId || null, name: finalResult.name || null, detail: `${finalResult.examName || ""} ${finalResult.academicYear || ""}`.trim() });
         res.send({
           message: "Result updated successfully",
           total: finalResult.total,
@@ -3008,6 +3048,7 @@ async function run() {
           student
         );
 
+        await logAudit(auditLogsCollection, req, { type: "result", action: "delete", studentId: student.studentId || null, name: student.name || null, detail: `${student.examName || ""} ${student.academicYear || ""}`.trim() });
         res.send({
           message: "Result deleted successfully",
           result,
@@ -3020,6 +3061,19 @@ async function run() {
       }
     });
 
+
+    // GET: অডিট ইতিহাস (শুধু admin key; frontend Admin সেশন যাচাই করে)
+    app.get("/audit-log", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const query = {};
+        if (req.query.type) query.type = String(req.query.type);
+        if (req.query.studentId) query.studentId = normalizeStudentId(req.query.studentId) || String(req.query.studentId);
+        const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+        const logs = await auditLogsCollection.find(query).sort({ at: -1 }).limit(limit).toArray();
+        res.send({ success: true, logs });
+      } catch (error) { res.status(500).send({ message: error.message }); }
+    });
 
     // ---------- Admission Applications (অনলাইন ভর্তি ফরম) ----------
     // POST public (অভিভাবক জমা দেন); GET/PATCH/DELETE শুধু admin.
@@ -3209,9 +3263,11 @@ async function run() {
               academicYear: year,
               createdAt: now,
               updatedAt: now,
+              ...auditFields(req),
             };
             try {
               await studentInfoCollection.insertOne(doc);
+              await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name, detail: "ভর্তি আবেদন অনুমোদন" });
               await syncRegistryFromInfo(studentsCollection, doc);
               studentId = next.studentId;
             } catch (error) {
