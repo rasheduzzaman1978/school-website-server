@@ -3555,7 +3555,7 @@ async function run() {
             `মোবাইল: ${doc.motherMobile || doc.fatherMobile}`,
             `রেফারেন্স নম্বর: ${doc.referenceNo}`,
             "",
-            "আবেদনের তালিকা দেখুন: https://goyhatta-gps.netlify.app/admissions/applications",
+            "আবেদনের তালিকা দেখুন: https://goyhatta-mgps.netlify.app/admissions/applications",
           ]
         );
         res.status(201).send({
@@ -3755,7 +3755,7 @@ async function run() {
             ...(doc.subject ? [`বিষয়: ${doc.subject}`] : []),
             `বার্তা: ${doc.message}`,
             "",
-            "প্রাপ্ত বার্তা দেখুন: https://goyhatta-gps.netlify.app/advice/messages",
+            "প্রাপ্ত বার্তা দেখুন: https://goyhatta-mgps.netlify.app/advice/messages",
           ]
         );
         res.status(201).send({
