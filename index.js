@@ -408,6 +408,16 @@ const normalizeYear = (year) => {
   return year;
 };
 
+// শাখা: শাখা না থাকলে সংরক্ষিত মান "প্রযোজ্য নয়"
+// Excel-এ ফাঁকা/"-"/"—" দিলেও একই মান হবে
+const SECTION_NA = "প্রযোজ্য নয়";
+const normalizeSection = (value) => {
+  const raw = String(value ?? "").trim();
+  if (["", "-", "—", "–", "নেই", "প্রযোজ্য নয়", "প্রযোজ্য নয়", "n/a", "na", "none"].includes(raw.toLowerCase()))
+    return SECTION_NA;
+  return raw.replace(/\s*শাখা\s*$/, "").trim() || SECTION_NA;
+};
+
 const idConflictMessage = (existingName) =>
   `এই আইডিটি ${existingName}-এর জন্য ব্যবহৃত হয়েছে, অন্য আইডি দিন`;
 
@@ -467,6 +477,7 @@ const buildResultDoc = (source = {}) => {
   if (doc.roll !== undefined) {
     doc.roll = coerceNumber(doc.roll);
   }
+  doc.section = normalizeSection(doc.section);
 
   if (doc.studentId !== undefined && doc.studentId !== null) {
     doc.studentId = normalizeStudentId(doc.studentId);
@@ -868,6 +879,9 @@ const extractStudentInfoFields = (source = {}) => {
           : source[field];
     }
   }
+  if (fields.currentSection !== undefined) {
+    fields.currentSection = normalizeSection(fields.currentSection);
+  }
   for (const field of ["fatherMobile", "motherMobile"]) {
     if (fields[field]) fields[field] = normalizeMobileNumber(fields[field]);
   }
@@ -951,7 +965,7 @@ const minimalStudentInfoDoc = (resultDoc) => {
     doc.currentClass = normalizeClassName(resultDoc.className);
   }
   if (resultDoc.section !== undefined) {
-    doc.currentSection = resultDoc.section;
+    doc.currentSection = normalizeSection(resultDoc.section);
   }
   if (resultDoc.roll !== undefined) {
     doc.currentRoll = coerceNumber(resultDoc.roll);
@@ -1728,10 +1742,9 @@ async function run() {
             );
           }
           if (change.currentSection !== undefined) {
-            fields.currentSection =
-              typeof change.currentSection === "string"
-                ? change.currentSection.trim()
-                : change.currentSection;
+            fields.currentSection = normalizeSection(
+              change.currentSection
+            );
           }
           if (change.currentRoll !== undefined) {
             fields.currentRoll = coerceNumber(
@@ -1770,9 +1783,6 @@ async function run() {
             doc.currentClass === undefined ||
             doc.currentClass === null ||
             doc.currentClass === "" ||
-            doc.currentSection === undefined ||
-            doc.currentSection === null ||
-            doc.currentSection === "" ||
             doc.currentRoll === undefined ||
             doc.currentRoll === null ||
             doc.currentRoll === ""
@@ -1781,7 +1791,7 @@ async function run() {
           }
           const key = [
             normalizeClassName(doc.currentClass),
-            String(doc.currentSection).trim(),
+            normalizeSection(doc.currentSection),
             String(coerceNumber(doc.currentRoll)),
           ].join("|");
           if (!rollGroups.has(key)) rollGroups.set(key, []);
@@ -1963,7 +1973,7 @@ async function run() {
         const sectionFilter =
           req.query.section ?? req.query.currentSection;
         if (sectionFilter !== undefined) {
-          query.currentSection = sectionFilter;
+          query.currentSection = normalizeSection(sectionFilter);
         }
         if (req.query.status !== undefined) {
           query.status = req.query.status;
@@ -3193,7 +3203,7 @@ async function run() {
                 normalizeDateOfBirth(application.dateOfBirth) ||
                 undefined,
               currentClass: className || undefined,
-              currentSection: "ক",
+              currentSection: String(application.classApplying || "").includes("প্রাক") ? SECTION_NA : "ক",
               status: "active",
               admissionYear: year,
               academicYear: year,
@@ -3445,9 +3455,9 @@ async function run() {
           );
         }
         if (req.body?.currentSection) {
-          query.currentSection = String(
+          query.currentSection = normalizeSection(
             req.body.currentSection
-          ).trim();
+          );
         }
         let students = await studentInfoCollection
           .find(query)
