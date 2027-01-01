@@ -274,6 +274,52 @@ const parseAdmissionYear = (studentId) => {
     : undefined;
 };
 
+// অটো আইডি: ভর্তির বছর + ৪ ডিজিটের ক্রমিক (শ্রেণির সঙ্গে সম্পর্ক নেই)।
+// ওই বছরের সবচেয়ে বড় ক্রমিকের পরেরটি দেওয়া হয় (max + 1)।
+const computeNextStudentId = async (
+  studentInfoCollection,
+  studentsCollection,
+  year
+) => {
+  const prefix = String(year);
+  const [infoDocs, registryDocs] = await Promise.all([
+    studentInfoCollection
+      .find(
+        { studentId: { $regex: `^${prefix}` } },
+        { projection: { studentId: 1 } }
+      )
+      .toArray(),
+    studentsCollection
+      .find(
+        { studentId: { $regex: `^${prefix}` } },
+        { projection: { studentId: 1 } }
+      )
+      .toArray(),
+  ]);
+  let maxSerial = 0;
+  for (const doc of [...infoDocs, ...registryDocs]) {
+    const normalized = normalizeStudentId(doc.studentId);
+    if (normalized && normalized.startsWith(prefix)) {
+      const serial = Number(normalized.slice(4));
+      if (serial > maxSerial) maxSerial = serial;
+    }
+  }
+  const nextSerial = maxSerial + 1;
+  if (nextSerial > 9999) return null;
+  return {
+    year,
+    serial: nextSerial,
+    studentId: `${prefix}${String(nextSerial).padStart(4, "0")}`,
+  };
+};
+
+const validAdmissionYear = (value) => {
+  const year = normalizeYear(value);
+  return Number.isInteger(year) && year >= 2015 && year <= 2099
+    ? year
+    : null;
+};
+
 // পুরনো হাইফেনসহ studentId (2026-0001) canonical রূপে
 // (20260001) রূপান্তরের idempotent startup migration।
 // প্রতিবার boot-এ চলে; ইতিমধ্যে রূপান্তরিত থাকলে no-op।
@@ -1906,6 +1952,29 @@ async function run() {
     });
 
     // GET: Single Student Info
+    // GET: পরের অটো আইডি (ভর্তির বছর অনুযায়ী) — শুধু admin key
+    app.get("/student-info/next-id", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const year =
+          validAdmissionYear(req.query.year) ??
+          new Date().getFullYear();
+        const next = await computeNextStudentId(
+          studentInfoCollection,
+          studentsCollection,
+          year
+        );
+        if (!next) {
+          return res.status(400).send({
+            message: "এই বছরের আইডির ক্রমিক শেষ হয়ে গেছে",
+          });
+        }
+        res.send({ success: true, ...next });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
     app.get("/student-info/:studentId", async (req, res) => {
       try {
         if (isStudentIdTooLong(req.params.studentId)) {
@@ -1943,12 +2012,32 @@ async function run() {
             message: STUDENT_ID_TOO_LONG_MESSAGE,
           });
         }
-        const studentId = normalizeStudentId(req.body?.studentId);
+        let studentId = normalizeStudentId(req.body?.studentId);
         const name = normalizeName(req.body?.name);
+        // আইডি না দিলে অটো আইডি: ভর্তির বছর (না থাকলে শিক্ষাবর্ষ,
+        // তাও না থাকলে চলতি বছর) + পরের ক্রমিক
+        const autoId = !studentId;
+        const autoYear =
+          validAdmissionYear(req.body?.admissionYear) ??
+          validAdmissionYear(req.body?.academicYear) ??
+          new Date().getFullYear();
+        if (autoId && name) {
+          const next = await computeNextStudentId(
+            studentInfoCollection,
+            studentsCollection,
+            autoYear
+          );
+          if (!next) {
+            return res.status(400).send({
+              message: "এই বছরের আইডির ক্রমিক শেষ হয়ে গেছে",
+            });
+          }
+          studentId = next.studentId;
+        }
 
         if (!studentId || !name) {
           return res.status(400).send({
-            message: "studentId ও name দুটোই দরকার",
+            message: "শিক্ষার্থীর নাম দেওয়া আবশ্যক",
           });
         }
         if (!isValidStatus(req.body.status)) {
@@ -2021,17 +2110,28 @@ async function run() {
           }
         }
 
-        try {
-          await studentInfoCollection.insertOne(doc);
-        } catch (error) {
-          if (error.code === 11000) {
+        // অটো আইডিতে একই সঙ্গে দুজন যোগ হলে পরের ক্রমিক নিয়ে আবার চেষ্টা
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            await studentInfoCollection.insertOne(doc);
+            break;
+          } catch (error) {
+            if (error.code !== 11000) throw error;
+            if (autoId && attempt < 20) {
+              const next = await computeNextStudentId(
+                studentInfoCollection,
+                studentsCollection,
+                autoYear
+              );
+              if (!next) throw error;
+              doc.studentId = next.studentId;
+              studentId = next.studentId;
+              continue;
+            }
             const raced = await studentInfoCollection.findOne({
-              studentId,
+              studentId: doc.studentId,
             });
-            if (
-              raced &&
-              normalizeName(raced.name) !== name
-            ) {
+            if (raced && normalizeName(raced.name) !== name) {
               return res.status(409).send({
                 message: idConflictMessage(raced.name),
                 existingName: raced.name,
@@ -2042,7 +2142,6 @@ async function run() {
               student: sanitizeStudentInfo(raced, req),
             });
           }
-          throw error;
         }
 
         await syncRegistryFromInfo(studentsCollection, doc);
@@ -2969,14 +3068,91 @@ async function run() {
         if (!["pending", "approved", "rejected"].includes(status)) {
           return res.status(400).send({ message: "সঠিক অবস্থা দিন" });
         }
-        const result = await admissionApplicationsCollection.updateOne(
-          { _id: new ObjectId(req.params.id) },
-          { $set: { status, updatedAt: new Date() } }
-        );
-        if (!result.matchedCount) {
+        const application =
+          await admissionApplicationsCollection.findOne({
+            _id: new ObjectId(req.params.id),
+          });
+        if (!application) {
           return res.status(404).send({ message: "আবেদনটি পাওয়া যায়নি" });
         }
-        res.send({ message: "আবেদনের অবস্থা হালনাগাদ হয়েছে", status });
+
+        // অনুমোদন করলে শিক্ষার্থীর তথ্যে অটো আইডিসহ এন্ট্রি তৈরি হয়
+        // (আগে তৈরি থাকলে একই আইডি ফেরত যায়, দ্বিতীয়বার তৈরি হয় না)
+        let studentId = application.studentId || null;
+        if (status === "approved" && !studentId) {
+          const year = new Date().getFullYear();
+          const className = normalizeClassName(
+            String(application.classApplying || "").replace(
+              /\s*শ্রেণি$/,
+              ""
+            )
+          );
+          for (let attempt = 0; attempt < 20 && !studentId; attempt += 1) {
+            const next = await computeNextStudentId(
+              studentInfoCollection,
+              studentsCollection,
+              year
+            );
+            if (!next) {
+              return res.status(400).send({
+                message: "এই বছরের আইডির ক্রমিক শেষ হয়ে গেছে",
+              });
+            }
+            const now = new Date();
+            const doc = {
+              studentId: next.studentId,
+              name: normalizeName(application.studentNameBn),
+              gender: application.gender || undefined,
+              fatherName: application.fatherName || undefined,
+              fatherMobile: application.fatherMobile || undefined,
+              motherName: application.motherName || undefined,
+              motherMobile: application.motherMobile || undefined,
+              village: application.permanentVillage || undefined,
+              dateOfBirth:
+                normalizeDateOfBirth(application.dateOfBirth) ||
+                undefined,
+              currentClass: className || undefined,
+              currentSection: "ক",
+              status: "active",
+              admissionYear: year,
+              academicYear: year,
+              createdAt: now,
+              updatedAt: now,
+            };
+            try {
+              await studentInfoCollection.insertOne(doc);
+              await syncRegistryFromInfo(studentsCollection, doc);
+              studentId = next.studentId;
+            } catch (error) {
+              if (error.code !== 11000) throw error;
+              // ক্রমিক অন্য কেউ নিয়ে নিয়েছে — পরেরটি নিয়ে আবার চেষ্টা
+            }
+          }
+          if (!studentId) {
+            return res.status(500).send({
+              message: "অটো আইডি তৈরি করা যায়নি, আবার চেষ্টা করুন",
+            });
+          }
+        }
+
+        await admissionApplicationsCollection.updateOne(
+          { _id: application._id },
+          {
+            $set: {
+              status,
+              updatedAt: new Date(),
+              ...(studentId ? { studentId } : {}),
+            },
+          }
+        );
+        res.send({
+          message:
+            status === "approved" && studentId
+              ? "আবেদন অনুমোদিত হয়েছে ও শিক্ষার্থীর আইডি তৈরি হয়েছে"
+              : "আবেদনের অবস্থা হালনাগাদ হয়েছে",
+          status,
+          studentId,
+        });
       } catch (error) {
         res.status(500).send({ message: error.message });
       }
