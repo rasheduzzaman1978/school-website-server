@@ -2268,6 +2268,68 @@ async function run() {
       }
     });
 
+    // GET: শিক্ষাবর্ষভিত্তিক শ্রেণি/লিঙ্গ পরিসংখ্যান ?from=2026&to=2030
+    // year-history থেকে; শুধু সংখ্যা যায়, কোনো ব্যক্তিগত তথ্য নয়।
+    // পঞ্চম শ্রেণি সমাপ্ত ও অন্যত্র চলে গেছে বাদে বর্তমান শিক্ষার্থী ধরা হয়,
+    // তাই ২০২৬-এ ৫০৪ ও প্রমোশনের পর ২০২৭-এ ৩৯৮ আসবে।
+    app.get("/student-info/year-stats", async (req, res) => {
+      try {
+        const from = normalizeYear(req.query.from) ?? 2026;
+        const to = normalizeYear(req.query.to) ?? 2030;
+        if (
+          typeof from !== "number" ||
+          typeof to !== "number" ||
+          to < from ||
+          to - from > 10
+        ) {
+          return res
+            .status(400)
+            .send({ message: "from/to ঠিকমতো দিন (যেমন ?from=2026&to=2030)" });
+        }
+        const genderOf = (value) => {
+          const gender = String(value || "").trim().toLowerCase();
+          if (["ছেলে", "ছাত্র", "male", "boy", "m"].includes(gender)) return "boys";
+          if (["মেয়ে", "মেয়ে", "ছাত্রী", "female", "girl", "f"].includes(gender))
+            return "girls";
+          return null;
+        };
+        const statsByYear = {};
+        const totalsByYear = {};
+        for (let year = from; year <= to; year++) {
+          const { byId } = await backfillYearHistory(year, {
+            studentInfoCollection,
+            studentYearHistoryCollection,
+            promotionLogsCollection,
+            resultsCollection,
+          });
+          const entries = await studentYearHistoryCollection
+            .find({ academicYear: year })
+            .toArray();
+          const stats = ALL_CLASS_NAMES.map((cls) => ({
+            class: cls,
+            boys: 0,
+            girls: 0,
+            total: 0,
+          }));
+          const byClass = new Map(stats.map((s) => [s.class, s]));
+          for (const entry of entries) {
+            const base = byId.get(entry.studentId);
+            if (!base || !isCurrentStudentStatus(entry.status)) continue;
+            const row = byClass.get(normalizeClassName(entry.currentClass));
+            if (!row) continue;
+            row.total += 1;
+            const gender = genderOf(base.gender);
+            if (gender) row[gender] += 1;
+          }
+          statsByYear[year] = stats;
+          totalsByYear[year] = stats.reduce((sum, s) => sum + s.total, 0);
+        }
+        res.send({ success: true, from, to, statsByYear, totalsByYear });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
     // GET: All Student Info
     // Filters: ?class=&section=&status=&year=
     // (currentClass/currentSection/academicYear নামেও চলবে)
