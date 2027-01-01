@@ -1662,6 +1662,10 @@ async function run() {
         const rollGroups = new Map();
         for (const doc of finalById.values()) {
           if (doc.status !== "active") continue;
+          // শুধু নতুন শিক্ষাবর্ষের শিক্ষার্থীদের মধ্যে রোল মিল যাচাই;
+          // আগের বছরের (এখনো প্রমোশন হয়নি) শিক্ষার্থী বাধা হবে না,
+          // যাতে শ্রেণি/শাখাভিত্তিক আলাদা প্রমোশন দেওয়া যায়
+          if (normalizeYear(doc.academicYear) !== toYear) continue;
           if (
             doc.currentClass === undefined ||
             doc.currentClass === null ||
@@ -1704,22 +1708,48 @@ async function run() {
           });
         }
 
+        // ইতিমধ্যে নতুন শিক্ষাবর্ষে থাকলে আবার প্রমোশন নয় — বাদ (skip)
+        const skippedAlready = prepared.filter(
+          (item) =>
+            normalizeYear(item.existing.academicYear) >= toYear
+        );
+        const toApply = prepared.filter(
+          (item) =>
+            !(normalizeYear(item.existing.academicYear) >= toYear)
+        );
+        if (toApply.length === 0) {
+          return res.status(409).send({
+            message:
+              "সবাই ইতিমধ্যে এই শিক্ষাবর্ষে প্রমোশন পেয়েছে, আবার প্রমোশন দেওয়া হয়নি। প্রয়োজনে শিক্ষার্থীর তথ্য সম্পাদনা করে ঠিক করুন।",
+            skippedCount: skippedAlready.length,
+            skippedIds: skippedAlready.map((i) => i.studentId),
+          });
+        }
+
         // প্রয়োগের আগের snapshot (undo-র জন্য)
-        const snapshot = prepared.map((item) => item.existing);
+        const snapshot = toApply.map((item) => item.existing);
         const logResult =
           await promotionLogsCollection.insertOne({
             createdAt: new Date(),
             fromYear:
               typeof fromYear === "number" ? fromYear : null,
             toYear,
-            changeCount: prepared.length,
+            changeCount: toApply.length,
+            mode:
+              typeof req.body?.mode === "string"
+                ? req.body.mode.slice(0, 40)
+                : "all",
+            scope:
+              typeof req.body?.scope === "string"
+                ? req.body.scope.slice(0, 80)
+                : "",
             snapshot,
             undone: false,
           });
 
         const now = new Date();
         await studentInfoCollection.bulkWrite(
-          prepared.map((item) => ({
+          toApply.map((item) => ({
             updateOne: {
               filter: { studentId: item.studentId },
               update: {
@@ -1732,18 +1762,35 @@ async function run() {
 
         res.send({
           message: "প্রমোশন সম্পন্ন হয়েছে",
-          promotedCount: prepared.filter(
+          promotedCount: toApply.filter(
             (item) =>
               (item.fields.status ?? item.existing.status) ===
               "active"
           ).length,
-          graduatedCount: prepared.filter(
+          graduatedCount: toApply.filter(
             (item) => item.fields.status === "graduated"
           ).length,
-          changedCount: prepared.length,
+          changedCount: toApply.length,
+          skippedCount: skippedAlready.length,
+          skippedIds: skippedAlready.map((i) => i.studentId),
           toYear,
           logId: logResult.insertedId,
         });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET: Promotion History (snapshot ছাড়া, Admin key লাগবে)
+    app.get("/student-info/promote/history", async (req, res) => {
+      try {
+        if (!requireWriteAccess(req, res)) return;
+        const logs = await promotionLogsCollection
+          .find({}, { projection: { snapshot: 0 } })
+          .sort({ createdAt: -1 })
+          .limit(50)
+          .toArray();
+        res.send({ success: true, history: logs });
       } catch (error) {
         res.status(500).send({ message: error.message });
       }
