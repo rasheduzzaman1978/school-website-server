@@ -610,6 +610,53 @@ const isAdminRequest = (req) => {
   return providedKey !== undefined && providedKey !== "";
 };
 
+
+// ---------- ফলাফল প্রকাশ নিয়ন্ত্রণ ----------
+// প্রতি শিক্ষাবর্ষ + পরীক্ষা অনুযায়ী প্রকাশিত/অপ্রকাশিত। সেটিংস frontend-এর
+// সঙ্গে একই ডেটাবেসের app-settings collection-এ (_id: "result-publish")।
+// ডিফল্ট: ২০২৬ ও আগের সব প্রকাশিত; পরের বছরগুলো Admin প্রকাশ না করা
+// পর্যন্ত অপ্রকাশিত। নির্ধারিত তারিখ-সময় (publishAt) পার হলে অটো-প্রকাশ।
+const RESULT_PUBLISH_DEFAULT_YEAR = 2026;
+const normalizeExamName = (value) =>
+  String(value || "")
+    .trim()
+    .replace(/য\u09bc/g, "\u09df")
+    .replace(/\s+/g, " ");
+const resultPublishKey = (year, examName) =>
+  `${normalizeYear(year)}|${normalizeExamName(examName)}`;
+const isResultPublished = (year, examName, entries, now = new Date()) => {
+  const entry = entries?.[resultPublishKey(year, examName)];
+  if (entry) {
+    if (entry.published === true) return true;
+    if (entry.publishAt && new Date(entry.publishAt) <= now) return true;
+    return false;
+  }
+  const y = normalizeYear(year);
+  return Number.isInteger(y) && y <= RESULT_PUBLISH_DEFAULT_YEAR;
+};
+const toBengaliDigits = (value) =>
+  String(value ?? "").replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[d]);
+const resultPublishMessage = (year, examName, entries) => {
+  const entry = entries?.[resultPublishKey(year, examName)];
+  if (entry?.message) return entry.message;
+  if (entry?.publishAt) {
+    const dateText = new Intl.DateTimeFormat("bn-BD", {
+      timeZone: "Asia/Dhaka",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }).format(new Date(entry.publishAt));
+    const timeText = new Intl.DateTimeFormat("bn-BD", {
+      timeZone: "Asia/Dhaka",
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(new Date(entry.publishAt));
+    return `ফলাফল প্রকাশের কাজ চলছে। আগামী ${dateText} ${timeText}-এ ফলাফল প্রকাশ করা হবে।`;
+  }
+  return "ফলাফল প্রকাশের কাজ চলছে। শীঘ্রই ফলাফল প্রকাশ করা হবে।";
+};
+
 // Write অনুমতি আছে কিনা; না থাকলে 401 পাঠিয়ে false ফেরত দেয়
 const requireWriteAccess = (req, res) => {
   if (process.env.ADMIN_API_KEY && !isAdminRequest(req)) {
@@ -956,6 +1003,13 @@ async function run() {
     const schoolSettingsCollection = db.collection("school-settings");
     const feedbackCollection = db.collection("feedback-messages");
     const studentPinsCollection = db.collection("studentPins");
+    const appSettingsCollection = db.collection("app-settings");
+    const getResultPublishEntries = async () => {
+      try {
+        const doc = await appSettingsCollection.findOne({ _id: "result-publish" });
+        return doc?.entries || {};
+      } catch { return {}; }
+    };
 
     // একই studentId দুইবার যাতে না থাকে
     await studentsCollection.createIndex(
@@ -2565,13 +2619,23 @@ async function run() {
     });
 
     // GET: All Results
+    // Admin key থাকলে (শিক্ষক/Admin যাচাই) সব ফলাফল, published চিহ্নসহ;
+    // না থাকলে শুধু প্রকাশিত ফলাফল — অপ্রকাশিত কখনো পাবলিক API-তে নয়।
     app.get("/results", async (req, res) => {
       try {
-        const results = await resultsCollection
-          .find()
-          .toArray();
-
-        res.send(results);
+        const [results, entries] = await Promise.all([
+          resultsCollection.find().toArray(),
+          getResultPublishEntries(),
+        ]);
+        const annotated = results.map((r) => ({
+          ...r,
+          published: isResultPublished(r.academicYear, r.examName, entries),
+        }));
+        res.send(
+          isAdminRequest(req)
+            ? annotated
+            : annotated.filter((r) => r.published)
+        );
       } catch (error) {
         res.status(500).send({
           message: error.message,
@@ -2600,7 +2664,24 @@ async function run() {
           });
         }
 
-        res.send(result);
+        const entries = await getResultPublishEntries();
+        const published = isResultPublished(
+          result.academicYear,
+          result.examName,
+          entries
+        );
+        if (!published && !isAdminRequest(req)) {
+          return res.status(403).send({
+            message: resultPublishMessage(
+              result.academicYear,
+              result.examName,
+              entries
+            ),
+            unpublished: true,
+          });
+        }
+
+        res.send({ ...result, published });
       } catch (error) {
         res.status(500).send({
           message: error.message,
