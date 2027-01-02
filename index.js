@@ -3501,6 +3501,12 @@ async function run() {
       value === undefined || value === null
         ? ""
         : String(value).trim().slice(0, max);
+    // মোবাইল নম্বরে কোন কোন অ্যাকাউন্ট আছে (ভর্তি ফরমের চেকবক্স)
+    const MOBILE_ACCOUNT_VALUES = ["nagad", "bkash", "rocket", "bank"];
+    const cleanMobileAccounts = (value) =>
+      Array.isArray(value)
+        ? MOBILE_ACCOUNT_VALUES.filter((v) => value.includes(v))
+        : [];
 
     app.post("/admission-applications", async (req, res) => {
       try {
@@ -3525,6 +3531,13 @@ async function run() {
         }
         doc.motherMobile = normalizeMobileNumber(doc.motherMobile);
         doc.fatherMobile = normalizeMobileNumber(doc.fatherMobile);
+        // টিক দেওয়া অ্যাকাউন্ট: allowlist-এর বাইরের মান বাদ; নম্বর না থাকলে টিকও থাকবে না
+        doc.motherMobileAccounts = doc.motherMobile
+          ? cleanMobileAccounts(body.motherMobileAccounts)
+          : [];
+        doc.fatherMobileAccounts = doc.fatherMobile
+          ? cleanMobileAccounts(body.fatherMobileAccounts)
+          : [];
         const required = [
           ["studentNameBn", "শিক্ষার্থীর নাম (বাংলায়)"],
           ["classApplying", "ভর্তির শ্রেণি"],
