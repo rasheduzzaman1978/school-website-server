@@ -3583,7 +3583,7 @@ async function run() {
             `মোবাইল: ${doc.motherMobile || doc.fatherMobile}`,
             `রেফারেন্স নম্বর: ${doc.referenceNo}`,
             "",
-            "আবেদনের তালিকা দেখুন: https://goyhatta-mgps.netlify.app/admissions/applications",
+            "আবেদনের তালিকা দেখুন: https://goyhatta-mgps.vercel.app/admissions/applications",
           ]
         );
         await notify(null, { type: "admission", title: "নতুন অনলাইন ভর্তি আবেদন এসেছে", body: [doc.studentNameBn, doc.classApplying].filter(Boolean).join(" — "), href: "/admissions/applications", roles: ["admin"] });
@@ -3785,7 +3785,7 @@ async function run() {
             ...(doc.subject ? [`বিষয়: ${doc.subject}`] : []),
             `বার্তা: ${doc.message}`,
             "",
-            "প্রাপ্ত বার্তা দেখুন: https://goyhatta-mgps.netlify.app/advice/messages",
+            "প্রাপ্ত বার্তা দেখুন: https://goyhatta-mgps.vercel.app/advice/messages",
           ]
         );
         await notify(null, { type: "feedback", title: "পরামর্শ বাক্সে নতুন বার্তা এসেছে", body: [doc.name, doc.subject].filter(Boolean).join(" — "), href: "/advice/messages", roles: ["admin"] });
