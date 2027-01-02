@@ -1564,7 +1564,7 @@ async function run() {
           studentId,
         });
 
-        if (Object.keys(fields).length > 0) await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য হালনাগাদ হয়েছে", body: updated.name || "", href: "/student-info", roles: ["admin", "teacher"] });
+        if (Object.keys(updates).length > 0) await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য হালনাগাদ হয়েছে", body: updated.name || "", href: "/student-info", roles: ["admin", "teacher"] });
         res.send({
           message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
           student: updated,
@@ -2123,6 +2123,7 @@ async function run() {
           ),
         ]);
 
+        await notify(req, { type: "student-info", title: "শিক্ষার্থীদের প্রমোশন হয়েছে", body: `${toApply.length} জন শিক্ষার্থী`, href: "/student-info", roles: ["admin", "teacher"] });
         res.send({
           message: "প্রমোশন সম্পন্ন হয়েছে",
           promotedCount: toApply.filter(
@@ -2217,6 +2218,7 @@ async function run() {
           { $set: { undone: true, undoneAt: new Date() } }
         );
 
+        await notify(req, { type: "student-info", title: "প্রমোশন ফিরিয়ে আনা হয়েছে", body: `${restoredCount} জন শিক্ষার্থী`, href: "/student-info", roles: ["admin", "teacher"] });
         res.send({
           message: "শেষ প্রমোশন ফিরিয়ে আনা হয়েছে",
           restoredCount,
@@ -2550,6 +2552,7 @@ async function run() {
           ]);
           await syncRegistryFromInfo(studentsCollection, updated);
           await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
+          await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য হালনাগাদ হয়েছে", body: updated.name || "", href: "/student-info", roles: ["admin", "teacher"] });
           return res.status(200).send({
             message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
             student: sanitizeStudentInfo(updated, req),
@@ -2706,6 +2709,7 @@ async function run() {
         ]);
         await syncRegistryFromInfo(studentsCollection, updated);
         if (Object.keys(fields).length > 0) await logAudit(auditLogsCollection, req, { type: "student-info", action: "update", studentId, name: updated.name });
+        if (Object.keys(fields).length > 0) await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য হালনাগাদ হয়েছে", body: updated.name || "", href: "/student-info", roles: ["admin", "teacher"] });
 
         res.send({
           message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
@@ -2740,6 +2744,7 @@ async function run() {
           });
         }
         await logAudit(auditLogsCollection, req, { type: "student-info", action: "delete", studentId, name: existingDoc?.name || null });
+        await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য মুছে ফেলা হয়েছে", body: existingDoc?.name || "", href: "/student-info", roles: ["admin", "teacher"] });
         res.send({
           message: "শিক্ষার্থীর তথ্য মুছে ফেলা হয়েছে",
           deletedCount: result.deletedCount,
@@ -3051,6 +3056,7 @@ async function run() {
         }
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "bulk-delete", studentId: null, name: null, detail: `${deletedCount}টি ফলাফল মুছে ফেলা হয়েছে` });
+        if (deletedCount > 0) await notify(req, { type: "result", title: "ফলাফল মুছে ফেলা হয়েছে", body: `${deletedCount}টি ফলাফল`, href: "/results", roles: ["admin", "teacher"] });
         res.send({
           message: "ফলাফল মুছে ফেলা হয়েছে",
           deletedCount,
@@ -3451,6 +3457,7 @@ async function run() {
         );
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "delete", studentId: student.studentId || null, name: student.name || null, detail: `${student.examName || ""} ${student.academicYear || ""}`.trim() });
+        await notify(req, { type: "result", title: "ফলাফল মুছে ফেলা হয়েছে", body: [student.name, student.examName].filter(Boolean).join(" — "), href: "/results", roles: ["admin", "teacher"] });
         res.send({
           message: "Result deleted successfully",
           result,
@@ -3674,6 +3681,7 @@ async function run() {
                 yearHistoryEntry(doc, { source: "admission-approval" }),
               ]);
               await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name, detail: "ভর্তি আবেদন অনুমোদন" });
+              await notify(req, { type: "student-info", title: "নতুন শিক্ষার্থীর তথ্য যোগ হয়েছে", body: doc.name || "", href: "/student-info", roles: ["admin", "teacher"] });
               await syncRegistryFromInfo(studentsCollection, doc);
               studentId = next.studentId;
             } catch (error) {
