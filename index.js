@@ -1225,6 +1225,20 @@ async function run() {
     const studentPinsCollection = db.collection("studentPins");
     const appSettingsCollection = db.collection("app-settings");
     const auditLogsCollection = db.collection("audit-logs");
+    const notificationsCollection = db.collection("notifications");
+    // নোটিফিকেশন ঘণ্টা: frontend একই collection থেকে অনুমতি অনুযায়ী পড়ে।
+    // লেখায় গোপন তথ্য (মোবাইল/জন্মতারিখ/আইডি নম্বর) রাখা হয় না।
+    const notify = async (req, { type, title, body = "", href = "/", roles = [], studentIds = [] }) => {
+      try {
+        const actor = req ? actorFromRequest(req) : null;
+        await notificationsCollection.insertOne({
+          type, title: String(title).slice(0, 200), body: String(body).slice(0, 300), href,
+          audience: { roles, userIds: [], studentIds: studentIds.filter(Boolean).map(String) },
+          actorKey: actor?.id ? `user:${actor.id}` : null,
+          readBy: [], createdAt: new Date(),
+        });
+      } catch (e) { console.error("Notification failed:", e.message); }
+    };
     await auditLogsCollection.createIndex({ at: -1 }).catch(() => {});
     const getResultPublishEntries = async () => {
       try {
@@ -1550,6 +1564,7 @@ async function run() {
           studentId,
         });
 
+        if (Object.keys(fields).length > 0) await notify(req, { type: "student-info", title: "শিক্ষার্থীর তথ্য হালনাগাদ হয়েছে", body: updated.name || "", href: "/student-info", roles: ["admin", "teacher"] });
         res.send({
           message: "শিক্ষার্থীর তথ্য হালনাগাদ করা হয়েছে",
           student: updated,
@@ -1781,6 +1796,7 @@ async function run() {
         }
 
         await logAudit(auditLogsCollection, req, { type: "student-info", action: "bulk-import", studentId: null, name: null, detail: `Excel আমদানি: নতুন ${insertedCount}, হালনাগাদ ${updatedCount}` });
+        await notify(req, { type: "student-info", title: "শিক্ষার্থীদের তথ্য হালনাগাদ হয়েছে", body: `Excel আমদানি: নতুন ${insertedCount} জন, হালনাগাদ ${updatedCount} জন`, href: "/student-info", roles: ["admin", "teacher"] });
         res
           .status(insertedCount > 0 ? 201 : 200)
           .send({
@@ -2595,6 +2611,7 @@ async function run() {
         await syncRegistryFromInfo(studentsCollection, doc);
         await logAudit(auditLogsCollection, req, { type: "student-info", action: "create", studentId: doc.studentId, name: doc.name });
 
+        await notify(req, { type: "student-info", title: "নতুন শিক্ষার্থীর তথ্য যোগ হয়েছে", body: doc.name || "", href: "/student-info", roles: ["admin", "teacher"] });
         res.status(201).send({
           message: "শিক্ষার্থীর তথ্য যোগ করা হয়েছে",
           student: sanitizeStudentInfo(doc, req),
@@ -2956,6 +2973,7 @@ async function run() {
         );
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "bulk-import", studentId: null, name: null, detail: `Excel আমদানি: ${insertedCount}টি ফলাফল` });
+        await notify(req, { type: "result", title: "ফলাফল হালনাগাদ হয়েছে", body: `Excel আমদানি: ${insertedCount}টি ফলাফল`, href: "/results", roles: ["admin", "teacher"] });
         res.status(insertedCount > 0 ? 201 : 200).send({
           message: "Bulk result import সম্পন্ন হয়েছে",
           insertedCount,
@@ -3251,6 +3269,7 @@ async function run() {
         ], studentYearHistoryCollection);
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "create", studentId: newResult.studentId || null, name: newResult.name || null, detail: `${newResult.examName || ""} ${newResult.academicYear || ""}`.trim() });
+        await notify(req, { type: "result", title: "নতুন ফলাফল যোগ হয়েছে", body: [newResult.name, newResult.examName].filter(Boolean).join(" — "), href: "/results/check", roles: ["admin", "teacher"], studentIds: [newResult.studentId] });
         res.status(201).send({
           message: "Result added successfully",
           result: updatedResult,
@@ -3377,6 +3396,7 @@ async function run() {
         );
 
         await logAudit(auditLogsCollection, req, { type: "result", action: "update", studentId: finalResult.studentId || null, name: finalResult.name || null, detail: `${finalResult.examName || ""} ${finalResult.academicYear || ""}`.trim() });
+        await notify(req, { type: "result", title: "ফলাফল হালনাগাদ হয়েছে", body: [finalResult.name, finalResult.examName].filter(Boolean).join(" — "), href: "/results/check", roles: ["admin", "teacher"], studentIds: [finalResult.studentId] });
         res.send({
           message: "Result updated successfully",
           total: finalResult.total,
@@ -3558,6 +3578,7 @@ async function run() {
             "আবেদনের তালিকা দেখুন: https://goyhatta-mgps.netlify.app/admissions/applications",
           ]
         );
+        await notify(null, { type: "admission", title: "নতুন অনলাইন ভর্তি আবেদন এসেছে", body: [doc.studentNameBn, doc.classApplying].filter(Boolean).join(" — "), href: "/admissions/applications", roles: ["admin"] });
         res.status(201).send({
           message: "আপনার ভর্তি আবেদন সফলভাবে জমা হয়েছে",
           referenceNo: doc.referenceNo,
@@ -3758,6 +3779,7 @@ async function run() {
             "প্রাপ্ত বার্তা দেখুন: https://goyhatta-mgps.netlify.app/advice/messages",
           ]
         );
+        await notify(null, { type: "feedback", title: "পরামর্শ বাক্সে নতুন বার্তা এসেছে", body: [doc.name, doc.subject].filter(Boolean).join(" — "), href: "/advice/messages", roles: ["admin"] });
         res.status(201).send({
           message: "আপনার বার্তা সফলভাবে পাঠানো হয়েছে। ধন্যবাদ!",
           insertedId: result.insertedId,
