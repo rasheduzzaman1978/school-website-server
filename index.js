@@ -524,7 +524,7 @@ const normalizeClassName = (value) => {
 const classIndexOf = (value) =>
   CLASS_NAMES.indexOf(normalizeClassName(value));
 
-const STUDENT_INFO_STATUSES = ["active", "promoted", "repeat", "completed", "left"];
+const STUDENT_INFO_STATUSES = ["active", "promoted", "repeat", "completed", "left", "inactive"];
 // বর্তমানে অধ্যয়নরত ধরা হয় (সংখ্যা/হাজিরা/প্রমোশনে আসবে)
 const CURRENT_STUDENT_STATUSES = ["active", "promoted", "repeat"];
 const STUDENT_STATUS_ALIASES = {
@@ -535,6 +535,7 @@ const STUDENT_STATUS_ALIASES = {
   "পঞ্চম শ্রেণি সমাপ্ত": "completed", "উত্তীর্ণ": "completed",
   left: "left", "অন্যত্র চলে গেছে": "left", "চলে গেছে": "left",
   "বিদ্যালয় ত্যাগ": "left",
+  inactive: "inactive", "নিষ্ক্রিয়": "inactive", "নিষ্ক্রিয়": "inactive",
 };
 const normalizeStudentStatus = (value) =>
   value === undefined || value === null || value === ""
@@ -543,7 +544,7 @@ const normalizeStudentStatus = (value) =>
 const isCurrentStudentStatus = (value) =>
   !value || CURRENT_STUDENT_STATUSES.includes(normalizeStudentStatus(value));
 const STUDENT_STATUS_ERROR =
-  "অবস্থা হতে হবে অধ্যয়নরত, শ্রেণি প্রোমোশন, পুনরাবৃত্তি, পঞ্চম শ্রেণি সমাপ্ত অথবা অন্যত্র চলে গেছে";
+  "বর্তমান অবস্থা হতে হবে অধ্যয়নরত, শ্রেণি প্রোমোশন, পুনরাবৃত্তি, পঞ্চম শ্রেণি সমাপ্ত, অন্যত্র চলে গেছে অথবা নিষ্ক্রিয়";
 
 // এই field গুলো public GET-এ কখনো যাবে না
 const STUDENT_INFO_PRIVATE_FIELDS = [
